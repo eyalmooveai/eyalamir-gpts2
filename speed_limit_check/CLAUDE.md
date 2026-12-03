@@ -1766,9 +1766,163 @@
     those just made on purpose - confirmed live via Playwright (manual
     `selectOption()` clears the active model and the choice survives a
     full page reload; "Use"/"show it here" are unaffected).
+  - **Follow-up, real user report: "I want to compare two months' models
+    of the same state, but the portal seems to prevent that" (AR
+    2026-09 vs. 2026-10)** - step 2 (period) was single-select, so
+    picking a second period just replaced the first; step 3 could only
+    ever list one period's tags at a time, and there was no way to get
+    both months' models into one 2-3-model selection at all. Fixed by
+    making step 2 multi-select (`togglePeriod()`, same interaction step
+    3's own checkboxes already use) and switching step 3's identity from
+    bare tag name to full `ModelEntry.key` (a tag name alone isn't
+    unique once models can be merged from more than one period - the
+    same tag re-archived in both Sep and Oct is two DIFFERENT models).
+    `compare_models()`/`_submit_compare_pair_job()` already passed each
+    side's own state/year/month independently to
+    `calc.model_registry_compare_models`, so a cross-period PAIR was
+    already supported at that layer - the only code that assumed a
+    single shared period across every selected model was
+    `list_common_columns()` (now a same-period fast path via the
+    deployed procedure, plus a cross-period fallback computed directly
+    via `INFORMATION_SCHEMA` intersection, since that procedure's own
+    signature only takes one scalar period) and `app.py`'s
+    `/models/columns`/`/models/compare` routes (now resolved purely from
+    `keys` via `_resolve_models_by_keys`, which groups keys by the
+    distinct periods they imply and re-resolves each group with its own
+    `list_tags()` call, instead of assuming one caller-supplied
+    state/year/month for everything).
+  - **Follow-up, explicit ask: "I want to plot the differences on a map
+    by filtering criteria and magnitude/categories (e.g. fc<=2,
+    difference size, state, etc)."** A deliberately SEPARATE feature
+    from the compare report's own histogram + capped (`_SAMPLE_CAP`,
+    200) disagreement sample above - that sample is just "a
+    representative taste," not ordered by severity and not filterable,
+    so it can't answer "show me every bad one that matches these
+    filters." `model_library.fetch_pair_disagreement_map()` builds its
+    own plain two-table JOIN (never the opaque
+    `calc.model_registry_compare_models` procedure) specifically because
+    a literal JOIN CAN be dry-run cost-estimated (unlike the procedure -
+    see this file's and `model_library.py`'s own notes on why that one
+    can't) and because only a query this module builds itself can apply
+    `WHERE functional_class <= ...`/`ABS(diff) >= ...` and `ORDER BY
+    abs_diff DESC LIMIT ...` server-side - same `$10`-confirm gate every
+    other real ad-hoc query in this app uses
+    (`bq_sql_console.COST_CONFIRMATION_THRESHOLD_USD`, reused rather than
+    a second threshold). "State" isn't a filter here - every archived
+    `archived_details_table` is already scoped to the one state step 1
+    picked, so there's nothing to filter by. A user-chosen row limit
+    defaults to 1000 and can be left "uncapped," but
+    `model_library.MAP_POINTS_HARD_CAP` (20,000) still applies
+    underneath even then - Leaflet markers aren't clustered here, so tens
+    of thousands with no cap would hang the browser regardless of query
+    cost; the response's own `truncated` flag says so plainly rather
+    than silently dropping rows. `PairResult` now carries `key_a`/`key_b`
+    (each pair's own `ModelEntry.key`) specifically so the frontend can
+    ask for exactly this pair's map without guessing it back out of
+    `tag_a`/`tag_b` (ambiguous once two periods can share a tag - see the
+    cross-period fix above). Served by `POST /models/compare/map`,
+    synchronous (unlike `/models/compare` - the result is always
+    LIMIT-bounded, so it doesn't need the background-job/polling
+    machinery a multi-CALL comparison does), rendered inside each pair's
+    own `<details>` block via Leaflet + OpenStreetMap tiles (same free,
+    no-API-key pattern every other map in this app uses, not Google Maps
+    JS) - lazily loaded (`ensureLeaflet()`) since this sidebar is
+    included on every page, including ones that never load Leaflet
+    themselves (the hub, `/deploy`). Marker radius is scaled relative to
+    THIS result set's own min/max abs-diff, same convention the Quality
+    page's own issue map already uses, not a fixed scale.
   - `Dockerfile`'s `COPY` line needs `model_library.py` - same "don't
     forget the new module" mistake this file already warns about more
     than once above.
+
+- **Lanes - the second real model in Archimedes** ("turn on the lanes
+  model in the home page... compare lanes models for July and October
+  2026, visualize a selected model (fc/state), visualize differences
+  between models" - explicit). `HUB_MODELS`'s Lanes card now has an
+  `href` (`/lanes`) like Speed Limits' own. **Read `lane_library.py`'s
+  own module docstring before touching this** - confirmed live against
+  BigQuery, not assumed:
+  - **No lanes model registry exists** - no `calc_archive`-style archive
+    table, no `calc.model_registry_*` procedures (every "lane" routine in
+    `calc.INFORMATION_SCHEMA.ROUTINES` is the production pipeline itself -
+    `detect_lanes*`/`prod_lanes*`/`lanes_full_pipeline`, not a
+    registry/compare API). Archival is just plain dated table-name
+    suffixes in `calc_out`: `lanes_features_<ST>` (live) and
+    `lanes_features_<ST>_<YYYY>_<MM>` snapshots. States today: CO, IL,
+    NC, ND (not nationwide) - only CO (2026-06+07) and ND (2026-07+10)
+    have two dated periods to actually compare yet.
+  - **The only comparable metric wired up is `number_of_lanes`**
+    (`lanes_features_<ST>`, one row per `here_segment_id`+`direction`) -
+    an explicit choice over the other 5 lanes table families (per-lane
+    `lane_geom` geometry, traffic-count/speed aggregates, a 17M-row 15-min
+    time series for ND alone), which aren't wired into compare/visualize
+    here. `here_segment_id` joins 1:1 to `maps.road_segments_<ST>.id`
+    (confirmed live) - that table, not any lanes table, is where
+    `functional_class`/`shape_geom`/`street_name` live, so every
+    fc-filtered or mapped lanes query joins it in.
+  - **Reuses model_library.py's `ModelEntry`/`PairResult`/
+    `ModelComparisonResult`/`StateEntry`/`PeriodEntry` shapes directly** -
+    a lanes "model" is just a `ModelEntry` with a fixed tag
+    (`lane_library.LANES_TAG`, since lanes has no per-period tag/variant
+    the way speed limits has multiple archived tags) and
+    `archived_details_table` pointed at the resolved `lanes_features`
+    table. This is deliberate, not incidental: it's what let the Model
+    Registry Compare sidebar's EXISTING 4-step flow (state -> period(s)
+    -> 2-3 models -> column -> compare, plus the per-pair "plot on map"
+    feature) work for lanes with no change to steps 1-3's own logic -
+    only a `model_type` picker (new pill row above step 1, "Speed
+    Limits"/"Lanes") and a `model_type` param threaded through every
+    `/models/*` call, dispatched in `app.py` between the speed-limits
+    functions (unchanged) and `lane_library`'s own
+    (`list_lanes_states`/`list_lanes_periods`/`list_lanes_tags`/
+    `list_lanes_common_columns`/`compare_lanes_pairs`/
+    `fetch_lanes_pair_disagreement_map`). `compare_lanes_pairs()` and
+    `compare_models()` share the exact same `on_event` protocol and
+    output shape, so `app.py`'s `_run_compare_job` (now takes a
+    `compare_fn` parameter) and the sidebar's existing polling/rendering
+    code need no lanes-specific branching at all.
+  - **Every real query this module runs is a plain JOIN it builds
+    itself** - unlike `compare_models()`, which has to call the opaque
+    `calc.model_registry_compare_models` procedure and therefore can't
+    get a pre-flight cost estimate, lanes has no procedure to work
+    around, so a dry-run estimate IS always possible here - gated the
+    same $10-confirm way every other real ad-hoc query in this app uses
+    (`bq_sql_console.COST_CONFIRMATION_THRESHOLD_USD`, reused rather than
+    a second threshold). `lane_library._run_cost_gated_query()` is the
+    one shared dry-run-then-maybe-run helper every lanes query function
+    uses.
+  - **`#state`/`#year`/`#month` on `/lanes`, not a `#table`/`#infer_field`
+    concept** - a lanes model has no table-dropdown equivalent, so
+    "Use this model"/the active-model feed (`setActiveModel`/
+    `applyActiveModelToPage` in `_model_library_sidebar.html`) now stores
+    `model_type` and explicitly skips touching `#table`/`#infer_field`
+    for a lanes active model (it would be a real speed-limits table
+    string like `calc_out.speed_limits_US_latest` being forced onto a
+    page that was never queried against it - same class of bug the
+    earlier "the selected table is not the one shown on the map" fix
+    addressed, just for a new model type). `renderPageModelNote()`
+    likewise shows nothing on a `#table` page for a lanes active model,
+    rather than promising a "show it here"/"filled in below" note the
+    page can't actually deliver on.
+  - **`/lanes` mirrors `explore.html`'s own map+filters pattern** (map
+    card first, filters card second, GET-form full-page-reload
+    convention) - state/period/max-functional-class/direction filters,
+    a single combined "Period" dropdown (not separate year/month pickers,
+    since archived periods are sparse and not a clean year x month
+    cross-product) that writes into hidden `#year`/`#month` fields and
+    dispatches a synthetic `change` event on them so the sidebar's own
+    "manual edit clears the active model" listener still fires. The map
+    itself (`lane_library.fetch_lanes_visualize_points()`, via
+    `GET /lanes/visualize-data`) has no disagreement to rank by (a single
+    model, not a pair) - ordered by functional_class ascending then
+    `here_segment_id`, capped (`VISUALIZE_DEFAULT_LIMIT`, 500) since
+    returning/rendering every segment in a state (up to ~400K rows) is
+    impractical either way; the same $10 cost-confirm gate applies here
+    too, shown inline above the map.
+  - `Dockerfile`'s `COPY` line needs `lane_library.py` - same "don't
+    forget the new module" mistake this file already warns about more
+    than once above (`templates/lanes.html` is covered by the existing
+    `COPY templates/ templates/` line, no change needed there).
 
 - `~/Claude/MooveAI/` already exists on the machine this is worked on and
   is where all local checkouts/deployments of this repo live - the repo

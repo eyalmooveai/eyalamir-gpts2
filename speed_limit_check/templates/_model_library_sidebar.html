@@ -152,6 +152,11 @@
   </p>
   <div id="model-lib-active" style="display:none; margin:10px 0 0;"></div>
 
+  <div class="model-lib-pill-row" id="mlib-type-row" style="margin:0 0 12px;">
+    <button type="button" class="model-lib-pill selected" data-type="speed_limits" onclick="selectModelType('speed_limits')">Speed Limits</button>
+    <button type="button" class="model-lib-pill" data-type="lanes" onclick="selectModelType('lanes')">Lanes</button>
+  </div>
+
   <div class="model-lib-step active" id="mlib-step-state">
     <div class="model-lib-step-head" onclick="toggleStepBody('state')">
       <div class="model-lib-step-num">1</div>
@@ -254,6 +259,20 @@
   // bare tag names - a bare tag name isn't unique once entries can come from
   // more than one period (the same tag archived in both Sep and Oct is two
   // DIFFERENT models, not a duplicate).
+  // modelType ("speed_limits" or "lanes") picks which backend
+  // list_states/list_periods/list_tags/list_common_columns/compare_*
+  // function every /models/* call below dispatches to (see app.py's own
+  // model_type branching) - lanes has no per-period registry "tag"
+  // concept, just one synthetic model per period, so steps 1-4's shape
+  // here needs NO branching of its own; only every fetch call's
+  // querystring/body needs `model_type` appended.
+  let modelType = 'speed_limits';
+  // Captured at the moment Compare is clicked, not read live from
+  // `modelType` - switching the picker after a compare has already run
+  // must not silently reinterpret an OLD result's pairs (still visible
+  // in the modal/report) as belonging to the NEW type if "Plot on map"
+  // is then clicked on one of them.
+  let compareModelType = 'speed_limits';
   let chosen = { state: null, periods: [], keys: [], column: null };
   let allStates = [];
   let tagsByPeriod = {}; // period key -> that period's fetched ModelEntry list (loaded lazily, kept so re-toggling a period doesn't refetch)
@@ -304,6 +323,7 @@
       localStorage.setItem(ACTIVE_MODEL_KEY, JSON.stringify({
         table: m.archived_details_table, state: m.state, year_num: m.year_num,
         month_num: m.month_num, label: m.label, column: column || null,
+        model_type: modelType,
       }));
     } catch (e) {}
   }
@@ -335,10 +355,17 @@
     const force = !!(options && options.force);
     const active = getActiveModel();
     if (!active) return;
+    // A lanes model's own "table" (e.g. calc_out.lanes_features_ND_2026_07)
+    // is meaningless as a speed-limits #table value - setting it on the
+    // Quality/Explore/Agent page's Table dropdown would just be wrong, not
+    // merely unhelpful (it isn't one of those pages' real table options).
+    // #state/#year/#month below are fine either way - both model types
+    // use the same meaning for those three fields.
+    const isLanesModel = active.model_type === 'lanes';
     const tableEl = document.getElementById('table');
     const tableForm = tableEl && tableEl.form;
     const tableIsGet = tableForm && tableForm.method && tableForm.method.toLowerCase() === 'get';
-    if (tableEl && active.table && (force || !tableIsGet)) {
+    if (tableEl && active.table && !isLanesModel && (force || !tableIsGet)) {
       if (tableEl.tagName === 'SELECT' && ![...tableEl.options].some(o => o.value === active.table)) {
         const opt = document.createElement('option');
         opt.value = active.table; opt.textContent = active.table; opt.selected = true;
@@ -351,9 +378,10 @@
     // left panel to the page itself" - auto-filling the main page's own
     // Inferred-field picker to match the column being compared, same
     // generic by-ID pattern #table already uses (and the same force
-    // rule - see above).
+    // rule - see above). Lanes' own "column" is always number_of_lanes,
+    // not a speed-limits inferred-field option - same isLanesModel guard.
     const inferEl = document.getElementById('infer_field');
-    if (inferEl && active.column && (force || !tableIsGet)) {
+    if (inferEl && active.column && !isLanesModel && (force || !tableIsGet)) {
       if (inferEl.tagName === 'SELECT' && ![...inferEl.options].some(o => o.value === active.column)) {
         const opt = document.createElement('option');
         opt.value = active.column; opt.textContent = active.column; opt.selected = true;
@@ -391,7 +419,14 @@
     const stateEl = document.getElementById('state');
     const anchorEl = tableEl || stateEl;
     let note = document.getElementById('model-lib-page-note');
-    if (!active || !anchorEl) {
+    // A lanes active model has nothing to show on a #table page (Quality/
+    // Explore/Agent) - there's no lanes equivalent of "Table" there, and
+    // applyActiveModelToPage() already deliberately never sets #table for
+    // one (see its own isLanesModel guard) - showing a note that promises
+    // "show it here"/"filled in below" for a field that's never actually
+    // filled would just be a lie the page then fails to deliver on.
+    const activeAppliesHere = active && !(active.model_type === 'lanes' && tableEl);
+    if (!activeAppliesHere || !anchorEl) {
       if (note) note.remove();
       return;
     }
@@ -438,7 +473,13 @@
     setActiveModel(m);
     const tableEl = document.getElementById('table');
     const form = tableEl && tableEl.form;
-    if (form && form.method && form.method.toLowerCase() === 'get') {
+    // A lanes model has nothing to apply on a #table page (see
+    // applyActiveModelToPage's own isLanesModel guard) - reloading that
+    // page's GET form here would just be a no-op refresh, so skip the
+    // auto-submit branch and fall through to the generic apply instead
+    // (which, on such a page, correctly does nothing visible either, but
+    // without a pointless navigation).
+    if (modelType !== 'lanes' && form && form.method && form.method.toLowerCase() === 'get') {
       // "Use" means use it now, on THIS page, not "remember this for
       // later" - a GET-form page (Quality/Explore) can safely navigate
       // itself to show it immediately; a POST-form page (Evaluator/
@@ -465,11 +506,12 @@
     const matches = statesMatching(document.getElementById('mlib-state-search').value);
     document.getElementById('mlib-state-count').textContent = `${matches.length} of ${allStates.length} states`;
     const shown = matches.slice(0, 8);
+    const countNoun = modelType === 'lanes' ? 'period' : 'run';
     document.getElementById('mlib-state-list').innerHTML = shown.map(s => `
       <div class="model-lib-option-row" data-state="${escapeHtml(s.state)}">
         <span class="code">${escapeHtml(s.state)}</span>
         <span class="name">${escapeHtml(STATE_NAMES[s.state] || '')}</span>
-        <span class="count">${s.run_count} run${s.run_count === 1 ? '' : 's'}</span>
+        <span class="count">${s.run_count} ${countNoun}${s.run_count === 1 ? '' : 's'}</span>
       </div>`).join('') + (matches.length > 8 ? `<p class="hint" style="font-size:0.7rem; color:var(--muted); margin:4px 0 0;">+ ${matches.length - 8} more - keep typing to narrow</p>` : '');
     document.querySelectorAll('#mlib-state-list .model-lib-option-row').forEach(el => {
       el.addEventListener('click', () => selectState(el.dataset.state));
@@ -511,7 +553,7 @@
 
   function loadPeriods(state) {
     document.getElementById('mlib-period-sub').textContent = `Loading periods for ${state}...`;
-    fetch(`/models/periods?state=${encodeURIComponent(state)}`)
+    fetch(`/models/periods?state=${encodeURIComponent(state)}&model_type=${modelType}`)
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {
         if (!ok || data.error) {
@@ -594,7 +636,7 @@
     const toFetch = chosen.periods.filter(pk => !tagsByPeriod[pk]);
     Promise.all(toFetch.map(pk => {
       const [y, m] = pk.split('-').map(Number);
-      return fetch(`/models/tags?state=${encodeURIComponent(chosen.state)}&year_num=${y}&month_num=${m}`)
+      return fetch(`/models/tags?state=${encodeURIComponent(chosen.state)}&year_num=${y}&month_num=${m}&model_type=${modelType}`)
         .then(r => r.json().then(data => ({ ok: r.ok, data, pk })));
     }))
       .then(results => {
@@ -709,7 +751,7 @@
   function loadColumns() {
     const labels = chosenLabels();
     document.getElementById('mlib-column-sub').textContent = `Loading columns common to ${labels.join(', ')}...`;
-    const params = new URLSearchParams();
+    const params = new URLSearchParams({ model_type: modelType });
     chosen.keys.forEach(k => params.append('key', k));
     fetch(`/models/columns?${params.toString()}`)
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
@@ -806,27 +848,52 @@
   };
   window.exportCompareCsv = function () {
     if (!lastCompareResult) return;
-    const rows = [['pair', 'segment_id', 'street_name', 'functional_class', 'value_a', 'value_b', 'abs_diff']];
+    const rows = [['pair', 'segment_id', 'direction', 'street_name', 'functional_class', 'value_a', 'value_b', 'abs_diff']];
     (lastCompareResult.pairs || []).forEach(p => {
       (p.sample || []).forEach(s => {
-        rows.push([`${p.tag_a} vs ${p.tag_b}`, s.segment_id, s.street_name, s.functional_class, s.value_a, s.value_b, s.abs_diff]);
+        rows.push([`${p.tag_a} vs ${p.tag_b}`, s.segment_id, s.direction, s.street_name, s.functional_class, s.value_a, s.value_b, s.abs_diff]);
       });
     });
     downloadBlob('model-registry-compare-disagreements.csv', rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
   };
 
-  function renderPairDetail(p, column) {
+  function renderPairDetail(p, column, idx) {
     const hist = p.histogram || {};
     const histRows = Object.entries(hist).map(([label, count]) => `
       <tr><td>${escapeHtml(label)}</td><td>${count.toLocaleString()}</td></tr>`).join('');
     const sample = p.sample || [];
     const disagreeCount = (p.total_segments || 0) - (p.agree_count || 0);
     const sampleRows = sample.map(s => {
+      const segLabel = s.direction != null ? `${s.segment_id} (dir ${s.direction})` : s.segment_id;
       const seg = (s.lat != null && s.lon != null)
-        ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener">${escapeHtml(s.segment_id)}</a>`
-        : escapeHtml(s.segment_id);
+        ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener">${escapeHtml(segLabel)}</a>`
+        : escapeHtml(segLabel);
+      // A lanes pair's rows are keyed by (segment, direction), not
+      // segment alone - the same segment_id can legitimately appear
+      // twice (one disagreement per direction); "(dir N)" is what makes
+      // that read as two real observations rather than a duplicate row.
       return `<tr><td>${seg}</td><td>${escapeHtml(s.street_name || '')}</td><td>${s.value_a}</td><td>${s.value_b}</td><td>${s.abs_diff}</td></tr>`;
     }).join('');
+    // "Plot on map" - a SEPARATE feature from the capped sample table
+    // above (see model_library.fetch_pair_disagreement_map's own
+    // docstring): a fresh, filtered, worst-first query, cost-estimated
+    // like every other real ad-hoc query in this app, not just a client-
+    // side filter over the already-capped 200-row sample. Only offered
+    // when this pair carries its own key_a/key_b (always true for a pair
+    // from a live compare run - see PairResult.key_a/key_b's own comment).
+    const mapControls = (p.key_a && p.key_b) ? `
+      <div style="margin:10px 0 0; padding:8px; border:1px solid var(--border, #ddd); border-radius:6px;">
+        <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 6px;">Plot matching disagreements on a map - a fresh query, filtered server-side (not just the sample above):</p>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:0.78rem;">
+          <label>Max functional class <input type="number" id="mlib-map-fc-${idx}" style="width:52px;" placeholder="any"></label>
+          <label>Min |diff| <input type="number" id="mlib-map-diff-${idx}" style="width:64px;" step="any" placeholder="any"></label>
+          <label>Limit <input type="number" id="mlib-map-limit-${idx}" style="width:76px;" value="${MAP_POINTS_DEFAULT_LIMIT}"></label>
+          <label><input type="checkbox" id="mlib-map-uncapped-${idx}" onchange="document.getElementById('mlib-map-limit-${idx}').disabled = this.checked"> uncapped</label>
+          <button type="button" class="btn-secondary" id="mlib-map-btn-${idx}" onclick="runPairMap(${idx}, ${JSON.stringify(p.key_a)}, ${JSON.stringify(p.key_b)}, ${JSON.stringify(column)})">Plot on map</button>
+        </div>
+        <div id="mlib-map-status-${idx}" style="margin-top:6px;"></div>
+        <div id="mlib-map-canvas-${idx}" style="display:none; height:320px; margin-top:8px; border-radius:6px;"></div>
+      </div>` : '';
     return `
       <details style="margin:10px 0;">
         <summary style="cursor:pointer; font-size:0.82rem; color:var(--muted);"><code>${escapeHtml(p.tag_a)}</code> vs <code>${escapeHtml(p.tag_b)}</code> &middot; diff breakdown &amp; disagreeing segments</summary>
@@ -842,12 +909,161 @@
               <tbody>${sampleRows}</tbody>
             </table>
           </div>` : '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No disagreements.</p>'}
+        ${mapControls}
       </details>`;
+  }
+
+  // --- "Plot on map" (per pair) - lazy-loads Leaflet since this sidebar
+  // is global (included on every page, including ones that never load
+  // Leaflet themselves, e.g. the hub/deploy-info pages) - never assume
+  // window.L already exists the way a page-specific template safely
+  // could. Same free Leaflet+OpenStreetMap pattern every other map in
+  // this app uses, no API key, not Google Maps JS.
+
+  const MAP_POINTS_DEFAULT_LIMIT = 1000;
+  const pairMaps = {}; // idx -> Leaflet map instance, so re-plotting the same pair reuses/clears it instead of re-initializing
+
+  function ensureLeaflet() {
+    if (window.L) return Promise.resolve();
+    if (window.__mlibLeafletLoading) return window.__mlibLeafletLoading;
+    window.__mlibLeafletLoading = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css';
+      document.head.appendChild(link);
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js';
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('Could not load the map library.'));
+      document.head.appendChild(script);
+    });
+    return window.__mlibLeafletLoading;
+  }
+
+  window.runPairMap = function (idx, keyA, keyB, column) {
+    const fcInput = document.getElementById(`mlib-map-fc-${idx}`);
+    const diffInput = document.getElementById(`mlib-map-diff-${idx}`);
+    const limitInput = document.getElementById(`mlib-map-limit-${idx}`);
+    const uncappedInput = document.getElementById(`mlib-map-uncapped-${idx}`);
+    const statusEl = document.getElementById(`mlib-map-status-${idx}`);
+    const mapEl = document.getElementById(`mlib-map-canvas-${idx}`);
+    const btn = document.getElementById(`mlib-map-btn-${idx}`);
+
+    const maxFc = fcInput.value.trim() === '' ? null : Number(fcInput.value);
+    const minDiff = diffInput.value.trim() === '' ? null : Number(diffInput.value);
+    const limit = uncappedInput.checked ? null : (limitInput.value.trim() === '' ? MAP_POINTS_DEFAULT_LIMIT : parseInt(limitInput.value, 10));
+
+    btn.disabled = true;
+    statusEl.textContent = 'Estimating cost...';
+    mapEl.style.display = 'none';
+    _requestPairMap(idx, keyA, keyB, column, maxFc, minDiff, limit, false, statusEl, mapEl, btn);
+  };
+
+  window.confirmPairMap = function (idx) {
+    const statusEl = document.getElementById(`mlib-map-status-${idx}`);
+    const mapEl = document.getElementById(`mlib-map-canvas-${idx}`);
+    const btn = document.getElementById(`mlib-map-btn-${idx}`);
+    const pending = JSON.parse(statusEl.dataset.pending || '{}');
+    statusEl.textContent = 'Running...';
+    _requestPairMap(idx, pending.keyA, pending.keyB, pending.column, pending.maxFc, pending.minDiff, pending.limit, true, statusEl, mapEl, btn);
+  };
+
+  function _requestPairMap(idx, keyA, keyB, column, maxFc, minDiff, limit, confirmed, statusEl, mapEl, btn) {
+    fetch('/models/compare/map', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key_a: keyA, key_b: keyB, column, model_type: compareModelType,
+        max_functional_class: maxFc, min_abs_diff: minDiff, limit, confirmed,
+      }),
+    })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        btn.disabled = false;
+        if (!ok || data.error) {
+          statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          return;
+        }
+        if (data.kind === 'cost_estimate') {
+          const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+          statusEl.dataset.pending = JSON.stringify({ keyA, keyB, column, maxFc, minDiff, limit });
+          statusEl.innerHTML = `
+            <span class="badge warn" style="display:inline-block;">Estimated ${gbText} / ${costText} - confirm to run</span>
+            <button type="button" class="btn-secondary" style="margin-left:6px;" onclick="confirmPairMap(${idx})">Yes, run it</button>`;
+          return;
+        }
+        renderPairMapResults(idx, data, statusEl, mapEl);
+      })
+      .catch(err => {
+        btn.disabled = false;
+        statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+      });
+  }
+
+  function renderPairMapResults(idx, data, statusEl, mapEl) {
+    const points = data.points || [];
+    const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+    const truncNote = data.truncated
+      ? ` &middot; showing the top ${data.row_limit.toLocaleString()} by size - more match these filters`
+      : '';
+    statusEl.innerHTML = `<span class="badge ok" style="display:inline-block;">${points.length.toLocaleString()} point${points.length === 1 ? '' : 's'} &middot; ${gbText} / ${costText}${truncNote}</span>`;
+
+    const withLoc = points.filter(p => p.lat != null && p.lon != null);
+    if (!withLoc.length) { mapEl.style.display = 'none'; return; }
+
+    ensureLeaflet().then(() => {
+      mapEl.style.display = 'block';
+      if (!pairMaps[idx]) {
+        pairMaps[idx] = L.map(mapEl);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
+        }).addTo(pairMaps[idx]);
+        pairMaps[idx].__layer = L.layerGroup().addTo(pairMaps[idx]);
+      }
+      const map = pairMaps[idx];
+      map.__layer.clearLayers();
+
+      // Marker radius scaled by THIS result set's own min/max abs_diff -
+      // same "relative to the sample's own range, not a fixed scale"
+      // convention the Quality page's issue map already uses (severity
+      // varies too much by metric for a fixed radius to read well either
+      // way).
+      const diffs = withLoc.map(p => p.abs_diff);
+      const minD = Math.min(...diffs), maxD = Math.max(...diffs);
+      const radiusFor = d => (minD === maxD) ? 8 : 5 + 9 * ((d - minD) / (maxD - minD));
+
+      withLoc.forEach(p => {
+        const marker = L.circleMarker([p.lat, p.lon], {
+          radius: radiusFor(p.abs_diff), color: '#00b5ad', fillColor: '#00b5ad', fillOpacity: 0.6, weight: 1,
+        });
+        const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
+        // p.direction is only present for a lanes pair (two directions of
+        // the same segment are two distinct, real disagreements, not a
+        // duplicate marker) - speed-limits points simply have none.
+        const dirNote = p.direction != null ? ` &middot; dir ${p.direction}` : '';
+        marker.bindPopup(`
+          <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
+          FC ${p.functional_class ?? 'n/a'} &middot; A: ${p.value_a} &middot; B: ${p.value_b} &middot; |diff|: ${p.abs_diff}<br>
+          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`);
+        marker.addTo(map.__layer);
+      });
+      map.fitBounds(L.latLngBounds(withLoc.map(p => [p.lat, p.lon])), { padding: [16, 16] });
+      // The container was display:none until the line above just set it
+      // to block - Leaflet sized itself against a 0x0 box if this isn't
+      // called after it's actually visible.
+      setTimeout(() => map.invalidateSize(), 50);
+    }).catch(err => {
+      statusEl.innerHTML += ` <span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+    });
   }
 
   function renderCompareResults(body, data) {
     const pairs = data.pairs || [];
     const { gbText, costText } = gbCostText(data.gb || 0, data.cost_usd || 0);
+    // A fresh compare run means every earlier map instance's own DOM
+    // nodes are about to be thrown away by the innerHTML replace below -
+    // drop the stale Leaflet instances too rather than leaking them.
+    Object.keys(pairMaps).forEach(k => { try { pairMaps[k].remove(); } catch (e) {} delete pairMaps[k]; });
     body.innerHTML = `
       <p style="margin:0 0 4px; font-size:0.85rem; color:var(--muted);">${escapeHtml(data.column)} &middot; joined on <code>here_segment_id</code></p>
       <p class="badge ok" style="display:inline-block;">Actual cost: ${gbText} / ${costText}</p>
@@ -865,7 +1081,7 @@
             <td>${p.avg_abs_diff != null ? p.avg_abs_diff : 'n/a'}</td>
           </tr>`).join('')}</tbody>
       </table>
-      ${pairs.map(p => renderPairDetail(p, data.column)).join('')}`;
+      ${pairs.map((p, idx) => renderPairDetail(p, data.column, idx)).join('')}`;
   }
 
   function pollCompareStatus(jobId, btn, body, fallbackPairsTotal) {
@@ -921,6 +1137,11 @@
     btn.disabled = true;
     modal.hidden = false;
     lastCompareResult = null;
+    // Capture the type THIS compare run is for - see compareModelType's
+    // own declaration comment on why this must not just read the live
+    // modelType later (the picker may move on before "Plot on map" is
+    // clicked on one of these results).
+    compareModelType = modelType;
     const pairsTotal = chosen.keys.length * (chosen.keys.length - 1) / 2;
     renderCompareRunning(body, { pairs_total: pairsTotal, pairs_done: 0, gb: 0, cost_usd: 0 }, pairsTotal);
 
@@ -931,7 +1152,7 @@
     fetch('/models/compare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ keys: chosen.keys, column: chosen.column }),
+      body: JSON.stringify({ keys: chosen.keys, column: chosen.column, model_type: modelType }),
     })
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {
@@ -948,19 +1169,48 @@
       });
   };
 
+  // --- model type (Speed Limits / Lanes) ----------------------------------
+
+  function loadStates() {
+    document.getElementById('mlib-state-count').textContent = '';
+    document.getElementById('mlib-state-list').textContent = 'Loading states…';
+    fetch(`/models/states?model_type=${modelType}`)
+      .then(r => r.json())
+      .then(data => {
+        allStates = data.states || [];
+        renderStates();
+      })
+      .catch(() => {
+        document.getElementById('mlib-state-list').textContent = 'Could not load states.';
+      });
+  }
+
+  window.selectModelType = function (type) {
+    if (type === modelType) return;
+    modelType = type;
+    document.querySelectorAll('#mlib-type-row .model-lib-pill').forEach(el => {
+      el.classList.toggle('selected', el.dataset.type === type);
+    });
+    // Same full reset changeState() already does - a different model
+    // type has nothing in common with whatever state/period/models were
+    // chosen for the old one.
+    chosen = { state: null, periods: [], keys: [], column: null };
+    tagsByPeriod = {};
+    currentTagEntries = [];
+    setStepStatus('state', 'active');
+    setChip('state', '');
+    document.getElementById('mlib-state-search').value = '';
+    ['period', 'tags', 'column'].forEach(n => { setStepStatus(n, 'locked'); setChip(n, ''); });
+    document.getElementById('mlib-step-period').classList.remove('done');
+    document.getElementById('mlib-step-tags').classList.remove('done');
+    closeModelCompareModal();
+    loadStates();
+  };
+
   // --- init ----------------------------------------------------------------
 
   document.getElementById('mlib-state-search').addEventListener('input', renderStates);
-
-  fetch('/models/states')
-    .then(r => r.json())
-    .then(data => {
-      allStates = data.states || [];
-      renderStates();
-    })
-    .catch(() => {
-      document.getElementById('mlib-state-list').textContent = 'Could not load states.';
-    });
+  loadStates();
 
   // Feed whatever model was already made "active" on a previous page into
   // THIS page's fields immediately - doesn't need any fetch above to

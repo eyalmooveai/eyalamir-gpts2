@@ -112,7 +112,7 @@ from typing import Optional
 from google.api_core.exceptions import GoogleAPICallError
 from google.cloud import bigquery
 
-from bq_sql_console import BQ_ON_DEMAND_PRICE_PER_TIB_USD
+from bq_sql_console import BQ_ON_DEMAND_PRICE_PER_TIB_USD, COST_CONFIRMATION_THRESHOLD_USD
 
 REGISTRY_TABLE = "calc_archive.model_registry_results"
 _BYTES_PER_GB = 1024 ** 3
@@ -576,6 +576,15 @@ class PairResult:
     # lat-lon via one small extra lookup - see _collect_compare_pair_result.
     histogram: dict = dataclasses.field(default_factory=dict)
     sample: list = dataclasses.field(default_factory=list)
+    # The two models' own stable identities (see ModelEntry.key) - not
+    # needed for the summary row/histogram/sample above, but the "plot on
+    # a map" feature (fetch_pair_disagreement_map, below) needs to know
+    # exactly which two models to re-query once the user picks filters
+    # for THIS pair specifically, without the frontend having to guess it
+    # back out of tag_a/tag_b (ambiguous once two periods can share a tag
+    # name - see the cross-period fix elsewhere in this module).
+    key_a: Optional[str] = None
+    key_b: Optional[str] = None
 
     def to_json(self) -> dict:
         agree_pct = (self.agree_count / self.total_segments) if self.total_segments else None
@@ -585,6 +594,7 @@ class PairResult:
             "avg_abs_diff": self.avg_abs_diff,
             "histogram": self.histogram,
             "sample": self.sample,
+            "key_a": self.key_a, "key_b": self.key_b,
         }
 
 
@@ -709,7 +719,7 @@ def _collect_compare_pair_result(
     return PairResult(
         tag_a=entry_a.tag, tag_b=entry_b.tag, total_segments=total, agree_count=agree,
         avg_abs_diff=avg_abs_diff, bytes_billed=(job.total_bytes_billed or 0) + meta_bytes_billed,
-        histogram=histogram, sample=sample,
+        histogram=histogram, sample=sample, key_a=entry_a.key, key_b=entry_b.key,
     )
 
 
@@ -776,3 +786,146 @@ def compare_models(
     log(f"Compared {[e.key for e in entries]} on {column} ({gb:.3f} GB, ${cost_usd:.4f} actual)")
     on_event("done", gb=gb, cost_usd=cost_usd)
     return ModelComparisonResult(kind="results", gb=gb, cost_usd=cost_usd, pairs=pairs)
+
+
+# --- Per-pair disagreement map (filtered, worst-first, cost-gated) ------
+# A separate feature from compare_models()'s own aggregate/histogram/
+# capped-sample above - "plot the differences on a map, filtered by
+# functional_class/magnitude/etc" (explicit user ask, after seeing the
+# compare report's existing disagreement table). compare_models()'s own
+# sample is capped at _SAMPLE_CAP (200) and ordered only by whatever order
+# the compare procedure's streamed rows happened to arrive in - fine for
+# "a representative taste of the disagreements" but not for "show me
+# every bad one that matches these filters" the way this feature needs.
+#
+# Unlike compare_models() (which has to call the opaque
+# calc.model_registry_compare_models procedure and therefore can't get a
+# pre-flight cost estimate - its real query is built via EXECUTE IMMEDIATE,
+# see the module docstring), this is a plain two-table JOIN this module
+# builds itself - a literal, dry-run-able query, so it CAN be estimated
+# and gated the same $10-confirm way every other real query in this app
+# is (reusing bq_sql_console.COST_CONFIRMATION_THRESHOLD_USD, so the
+# threshold stays in exactly one place) - and building it ourselves is
+# also what lets server-side filtering (functional_class, min abs diff)
+# and a worst-first ORDER BY/LIMIT happen at all, neither of which the
+# opaque procedure's own output supports.
+
+MAP_POINTS_DEFAULT_LIMIT = 1000
+# A hard technical ceiling even when the caller asks for "uncapped" -
+# Leaflet markers aren't virtualized/clustered here, so tens of thousands
+# of them would hang the browser tab regardless of how cheap the query
+# itself is. fetch_pair_disagreement_map()'s own `truncated` flag says
+# plainly whenever this ceiling (or the caller's own smaller limit) cut
+# the result short, never silently.
+MAP_POINTS_HARD_CAP = 20000
+
+
+def _pair_disagreement_map_sql(
+    project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str,
+    max_functional_class: Optional[float], min_abs_diff: Optional[float], row_limit: int,
+) -> tuple[str, list]:
+    """Builds the plain JOIN this feature needs (never the opaque compare
+    procedure - see the section comment above). `column` must already be
+    a validated common metric column (checked by the one caller,
+    fetch_pair_disagreement_map, before this is ever built) - BigQuery
+    can't parameterize a column/identifier, so this is the one place a
+    column name gets string-interpolated into SQL, and it's only safe
+    because that check already happened. Every actual VALUE (the
+    filters, the limit) is still a real bound query parameter, never
+    interpolated."""
+    col_a = f"ROUND(a.{column})" if column in _NEEDS_ROUNDING else f"a.{column}"
+    col_b = f"ROUND(b.{column})" if column in _NEEDS_ROUNDING else f"b.{column}"
+    ds_a, tbl_a = entry_a.archived_details_table.split(".", 1)
+    ds_b, tbl_b = entry_b.archived_details_table.split(".", 1)
+
+    where = [f"{col_a} IS NOT NULL", f"{col_b} IS NOT NULL", f"{col_a} != {col_b}"]
+    params = [bigquery.ScalarQueryParameter("p_limit", "INT64", row_limit)]
+    if max_functional_class is not None:
+        where.append("a.functional_class <= @p_max_fc")
+        params.append(bigquery.ScalarQueryParameter("p_max_fc", "FLOAT64", max_functional_class))
+    if min_abs_diff is not None:
+        where.append(f"ABS({col_a} - {col_b}) >= @p_min_diff")
+        params.append(bigquery.ScalarQueryParameter("p_min_diff", "FLOAT64", min_abs_diff))
+
+    sql = f"""
+        SELECT
+            a.here_segment_id AS segment_id, a.street_name AS street_name,
+            a.functional_class AS functional_class,
+            ST_Y(ST_CENTROID(a.geom)) AS lat, ST_X(ST_CENTROID(a.geom)) AS lon,
+            {col_a} AS value_a, {col_b} AS value_b,
+            ABS({col_a} - {col_b}) AS abs_diff
+        FROM `{project}.{ds_a}.{tbl_a}` AS a
+        JOIN `{project}.{ds_b}.{tbl_b}` AS b USING (here_segment_id)
+        WHERE {" AND ".join(where)}
+        ORDER BY abs_diff DESC
+        LIMIT @p_limit
+    """
+    return sql, params
+
+
+def fetch_pair_disagreement_map(
+    project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str,
+    max_functional_class: Optional[float] = None, min_abs_diff: Optional[float] = None,
+    limit: Optional[int] = None, confirmed: bool = False,
+) -> dict:
+    """Dry-run-estimates, then (once cheap enough or confirmed) runs, the
+    plain JOIN query above - same estimate-then-maybe-run shape
+    bq_sql_console.run_sql_console() already uses for this app's other
+    real ad-hoc queries, reusing its own $10 threshold so there's one
+    definition of "needs confirming", not a second copy. The dry run's
+    own bytes_processed is reported as the real cost too (not a second
+    post-execution bytes_billed lookup) - valid here specifically because
+    this query has no dynamic SQL (unlike model_registry_compare_models),
+    so a dry run of it is an exact prediction of what running it actually
+    costs, same assumption run_sql_console() already relies on for its
+    own plain SELECT/WITH queries.
+
+    `limit=None` means "uncapped" from the caller's point of view, but
+    MAP_POINTS_HARD_CAP still applies underneath - see that constant's
+    own comment. Returns one of:
+      {"kind": "error", "bq_error": str}
+      {"kind": "cost_estimate", "gb": float, "cost_usd": float}
+      {"kind": "results", "points": [...], "gb": float, "cost_usd": float,
+       "truncated": bool, "row_limit": int}
+    """
+    if column not in _METRIC_COLUMNS:
+        return {"kind": "error", "bq_error": f"{column!r} isn't a valid metric column to plot."}
+    if not entry_a.archived_details_table or not entry_b.archived_details_table:
+        return {"kind": "error", "bq_error": "Missing archived details table for one of the selected models."}
+
+    row_limit = MAP_POINTS_HARD_CAP if limit is None else max(1, min(int(limit), MAP_POINTS_HARD_CAP))
+    # Request one extra row so "was this cut off" is knowable without a
+    # second COUNT(*) query - the (row_limit + 1)th row itself is never
+    # shown, just used as a truncation signal.
+    sql, params = _pair_disagreement_map_sql(
+        project, entry_a, entry_b, column, max_functional_class, min_abs_diff, row_limit + 1,
+    )
+
+    client = bigquery.Client(project=project)
+    try:
+        dry_job = client.query(sql, job_config=bigquery.QueryJobConfig(
+            query_parameters=params, dry_run=True, use_query_cache=False))
+    except GoogleAPICallError as e:
+        return {"kind": "error", "bq_error": str(e)}
+    gb, cost_usd = bytes_to_gb_cost(dry_job.total_bytes_processed or 0)
+
+    if not confirmed and cost_usd > COST_CONFIRMATION_THRESHOLD_USD:
+        return {"kind": "cost_estimate", "gb": gb, "cost_usd": cost_usd}
+
+    try:
+        job = client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params))
+        rows = list(job.result())
+    except GoogleAPICallError as e:
+        return {"kind": "error", "bq_error": str(e)}
+
+    truncated = len(rows) > row_limit
+    rows = rows[:row_limit]
+    points = [{
+        "segment_id": r.segment_id, "street_name": r.street_name,
+        "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
+        "value_a": r.value_a, "value_b": r.value_b, "abs_diff": round(r.abs_diff, 3),
+    } for r in rows]
+    return {
+        "kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd,
+        "truncated": truncated, "row_limit": row_limit,
+    }

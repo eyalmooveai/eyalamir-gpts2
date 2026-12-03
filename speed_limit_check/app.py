@@ -97,11 +97,21 @@ from model_library import (
     MAX_COMPARE_MODELS,
     bytes_to_gb_cost,
     compare_models,
+    fetch_pair_disagreement_map,
     find_model,
     list_common_columns,
     list_periods,
     list_states,
     list_tags,
+)
+from lane_library import (
+    compare_lanes_pairs,
+    fetch_lanes_pair_disagreement_map,
+    fetch_lanes_visualize_points,
+    list_lanes_common_columns,
+    list_lanes_periods,
+    list_lanes_states,
+    list_lanes_tags,
 )
 from precision_sample import (
     MAX_SAMPLE_SIZE as PRECISION_MAX_SAMPLE_SIZE,
@@ -110,10 +120,10 @@ from precision_sample import (
     run_precision_sample,
 )
 
-# The Archimedes hub's model catalog - only "Speed Limits" has a built tool
-# today (this app); the rest are placeholders naming what MooveAI expects
-# to add here, so the hub is truthful about what exists without promising
-# a href that 404s.
+# The Archimedes hub's model catalog - "Speed Limits" and "Lanes" each have
+# a built tool today (this app); the rest are placeholders naming what
+# MooveAI expects to add here, so the hub is truthful about what exists
+# without promising a href that 404s.
 HUB_MODELS = [
     {
         "name": "Speed Limits", "href": "/speed-limits", "icon": "speed_limits.svg",
@@ -121,8 +131,9 @@ HUB_MODELS = [
                        "a per-segment Street View sign check, and a batch evaluator across up to 1000 segments at once.",
     },
     {
-        "name": "Lanes", "href": None, "icon": "lanes.svg",
-        "description": "Results and performance for lane-level inference - not yet available in Archimedes.",
+        "name": "Lanes", "href": "/lanes", "icon": "lanes.svg",
+        "description": "Lane-count results for CO/IL/NC/ND (not yet nationwide) - visualize one model, filtered by "
+                       "functional class, or compare two archived periods of the same state (e.g. Jul vs. Oct 2026).",
     },
     {
         "name": "Construction Zones", "href": None, "icon": "construction_zones.svg",
@@ -635,11 +646,16 @@ def _get_compare_job(job_id: str) -> dict | None:
         return dict(job) if job else None
 
 
-def _run_compare_job(job_id: str, column: str, entries: list) -> None:
-    """Runs compare_models() in a background thread, translating its
-    on_event callback into updates on this job's COMPARE_JOBS record -
-    see model_library.compare_models's own docstring for what each event
-    carries. Never writes the final gb/cost_usd directly: the status
+def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare_models) -> None:
+    """Runs compare_fn() (model_library.compare_models by default, or
+    lane_library.compare_lanes_pairs for a lanes comparison - see
+    /models/compare's own model_type dispatch) in a background thread,
+    translating its on_event callback into updates on this job's
+    COMPARE_JOBS record. Both compare functions share the exact same
+    on_event protocol/PairResult output shape (see
+    lane_library.compare_lanes_pairs's own docstring for why that's
+    deliberate), so this translation layer needs no model_type branching
+    of its own. Never writes the final gb/cost_usd directly: the status
     route always recomputes them from bytes_so_far (+ whatever the
     in-progress pair has processed), so there's one formula, not two
     that could drift apart (see model_library.bytes_to_gb_cost)."""
@@ -665,7 +681,7 @@ def _run_compare_job(job_id: str, column: str, entries: list) -> None:
                     job["current_pair_bytes_processed"] = 0
 
     try:
-        result = compare_models(DEFAULT_PROJECT, column, entries, log=print, on_event=on_event)
+        result = compare_fn(DEFAULT_PROJECT, column, entries, log=print, on_event=on_event)
     except Exception as e:
         _update_compare_job(job_id, status="error", error=f"{type(e).__name__}: {e}")
         return
@@ -1510,11 +1526,15 @@ def _sql_console_response(text: str):
 def models_states():
     """Step 1 of the model-library sidebar's cascading picker
     (templates/_model_library_sidebar.html) - every state with at least
-    one archived run, via calc.model_registry_list_states(). Each step
-    of this picker only ever fetches what the previous step narrowed to,
-    never the full registry - see model_library.py's module docstring."""
+    one archived run, via calc.model_registry_list_states() for
+    model_type=speed_limits (default) or lane_library.list_lanes_states()
+    (live INFORMATION_SCHEMA table-name discovery - lanes has no
+    registry, see that module's own docstring) for model_type=lanes.
+    Each step of this picker only ever fetches what the previous step
+    narrowed to, never the full registry/table list."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
     try:
-        states = list_states(DEFAULT_PROJECT)
+        states = list_lanes_states(DEFAULT_PROJECT) if model_type == "lanes" else list_states(DEFAULT_PROJECT)
     except Exception as e:
         return jsonify({"error": f"Could not load states: {type(e).__name__}: {e}"}), 500
     return jsonify({"states": [s.to_json() for s in states]})
@@ -1522,18 +1542,20 @@ def models_states():
 
 @app.route("/models/periods", methods=["GET"])
 def models_periods():
-    """Step 2 - periods archived for one state (query param `state`)."""
+    """Step 2 - periods archived for one state (query param `state`),
+    dispatched by `model_type` the same way models_states() is."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
     state = (request.args.get("state") or "").strip()
     if not state:
         return jsonify({"error": "state is required"}), 400
     try:
-        periods = list_periods(DEFAULT_PROJECT, state)
+        periods = list_lanes_periods(DEFAULT_PROJECT, state) if model_type == "lanes" else list_periods(DEFAULT_PROJECT, state)
     except Exception as e:
         return jsonify({"error": f"Could not load periods for {state}: {type(e).__name__}: {e}"}), 500
     return jsonify({"periods": [p.to_json() for p in periods]})
 
 
-def _resolve_models_by_keys(keys):
+def _resolve_models_by_keys(keys, model_type="speed_limits"):
     """Resolves a list of ModelEntry.key strings ("tag|state|year_num|
     month_num") into real ModelEntry objects - the shared helper
     /models/columns and /models/compare both use now that step 2 (period)
@@ -1554,7 +1576,11 @@ def _resolve_models_by_keys(keys):
 
     Returns (entries, None) in the SAME order as `keys` on success, or
     (None, (response, status)) on any malformed/stale/forged key - ready
-    to `return err` directly from the caller."""
+    to `return err` directly from the caller. `model_type` picks which
+    per-period lookup re-resolves each group (list_tags for speed limits,
+    lane_library.list_lanes_tags for lanes) - every key in one call is
+    assumed to share the same model_type, which every caller here already
+    guarantees (a request is never a mix of the two)."""
     parsed = []
     for key in keys:
         parts = key.split("|")
@@ -1573,7 +1599,10 @@ def _resolve_models_by_keys(keys):
         period = (state, year_num, month_num)
         if period not in entries_by_period:
             try:
-                entries_by_period[period] = list_tags(DEFAULT_PROJECT, state, year_num, month_num)
+                entries_by_period[period] = (
+                    list_lanes_tags(DEFAULT_PROJECT, state, year_num, month_num) if model_type == "lanes"
+                    else list_tags(DEFAULT_PROJECT, state, year_num, month_num)
+                )
             except Exception as e:
                 return None, (jsonify({
                     "error": f"Could not load models for {state} {year_num}-{month_num:02d}: {type(e).__name__}: {e}",
@@ -1602,14 +1631,21 @@ def _parse_year_month(args):
 
 @app.route("/models/tags", methods=["GET"])
 def models_tags():
-    """Step 3 - archived tags for one state+period (query params
-    `state`, `year_num`, `month_num`)."""
+    """Step 3 - archived models for one state+period (query params
+    `state`, `year_num`, `month_num`, `model_type`). For lanes this
+    always resolves to exactly one synthetic entry (see
+    lane_library.list_lanes_tags's own docstring) - the frontend's step 3
+    checkbox list ends up with one row per selected period either way."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
     state = (request.args.get("state") or "").strip()
     year_num, month_num, err = _parse_year_month(request.args)
     if err:
         return err
     try:
-        entries = list_tags(DEFAULT_PROJECT, state, year_num, month_num)
+        entries = (
+            list_lanes_tags(DEFAULT_PROJECT, state, year_num, month_num) if model_type == "lanes"
+            else list_tags(DEFAULT_PROJECT, state, year_num, month_num)
+        )
     except Exception as e:
         return jsonify({"error": f"Could not load models for {state} {year_num}-{month_num:02d}: {type(e).__name__}: {e}"}), 500
     return jsonify({"models": [m.to_json() for m in entries]})
@@ -1619,22 +1655,20 @@ def models_tags():
 def models_columns():
     """Step 4 - numeric columns common to every one of 2-3 selected
     models (repeated query param `key`, each a ModelEntry.key - see
-    _resolve_models_by_keys). Used to take a single shared `state`/
-    `year_num`/`month_num` plus repeated `tag`, which assumed every
-    selected model came from the same archived period - broken the
-    moment step 2 (period) became multi-select, since a cross-period
-    selection has no single period left to re-resolve `tag` against.
-    `key` already carries its own state/year/month (see
-    model_library.ModelEntry.key), so that's now the only identifier
-    this takes."""
+    _resolve_models_by_keys). `key` already carries its own state/year/
+    month (see model_library.ModelEntry.key), so that's the only
+    identifier this takes - plus `model_type`, since lanes' version of
+    this (lane_library.list_lanes_common_columns) always just returns
+    [LANES_METRIC_COLUMN] rather than discovering an intersection."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
     keys = request.args.getlist("key")
     if len(keys) < 2:
         return jsonify({"error": "Pick at least 2 models."}), 400
-    chosen, err = _resolve_models_by_keys(keys)
+    chosen, err = _resolve_models_by_keys(keys, model_type)
     if err:
         return err
     try:
-        columns = list_common_columns(DEFAULT_PROJECT, chosen)
+        columns = list_lanes_common_columns(chosen) if model_type == "lanes" else list_common_columns(DEFAULT_PROJECT, chosen)
     except Exception as e:
         return jsonify({"error": f"Could not load common columns: {type(e).__name__}: {e}"}), 500
     return jsonify({"columns": columns})
@@ -1665,8 +1699,15 @@ def models_compare():
     take - returns a job_id immediately; the sidebar polls
     /models/compare/status/<job_id> for live progress and the final
     result, same pattern this app already uses for the sign checker
-    (JOBS) and the Quality page's own aggregate query (QUALITY_JOBS)."""
+    (JOBS) and the Quality page's own aggregate query (QUALITY_JOBS).
+
+    `model_type` ("speed_limits", the default, or "lanes") picks which
+    compare function _run_compare_job actually calls
+    (model_library.compare_models vs. lane_library.compare_lanes_pairs) -
+    both share the same on_event protocol/output shape, so nothing else
+    here needs to branch on it."""
     data = request.get_json(silent=True) or {}
+    model_type = (data.get("model_type") or "speed_limits").strip()
     keys = data.get("keys") or []
     column = (data.get("column") or "").strip()
 
@@ -1677,19 +1718,20 @@ def models_compare():
     if not column:
         return jsonify({"error": "Pick a column to compare."}), 400
 
-    chosen, err = _resolve_models_by_keys(keys)
+    chosen, err = _resolve_models_by_keys(keys, model_type)
     if err:
         return err
 
     try:
-        common_columns = list_common_columns(DEFAULT_PROJECT, chosen)
+        common_columns = list_lanes_common_columns(chosen) if model_type == "lanes" else list_common_columns(DEFAULT_PROJECT, chosen)
     except Exception as e:
         return jsonify({"error": f"Could not verify {column}: {type(e).__name__}: {e}"}), 500
     if column not in common_columns:
         return jsonify({"error": f"{column} isn't a common numeric column across the selected models - refresh and pick again."}), 400
 
     job_id = _new_compare_job()
-    thread = threading.Thread(target=_run_compare_job, args=(job_id, column, chosen), daemon=True)
+    compare_fn = compare_lanes_pairs if model_type == "lanes" else compare_models
+    thread = threading.Thread(target=_run_compare_job, args=(job_id, column, chosen, compare_fn), daemon=True)
     thread.start()
     return jsonify({"job_id": job_id}), 202
 
@@ -1717,6 +1759,160 @@ def models_compare_status(job_id):
         "gb": gb, "cost_usd": cost_usd,
         "pairs": job.get("pairs", []),
     })
+
+
+@app.route("/models/compare/map", methods=["POST"])
+def models_compare_map():
+    """Plot one compared pair's disagreeing segments on a map, filtered by
+    functional_class/minimum difference size and capped at a chosen (or
+    uncapped, up to MAP_POINTS_HARD_CAP) row limit - a separate feature
+    from the compare report's own histogram/capped sample, for "show me
+    every bad one that matches these filters, worst first" rather than
+    "a representative taste" (see model_library.fetch_pair_disagreement_map's
+    own docstring for why this needed its own plain, dry-run-able query
+    instead of reusing the compare procedure's output).
+
+    `key_a`/`key_b` are the pair's own ModelEntry.key strings (from the
+    compare report's PairResult.key_a/key_b - never a raw table name),
+    re-resolved via _resolve_models_by_keys the same as every other model-
+    identifying route here, so a stale/forged key just fails the lookup
+    rather than reaching BigQuery. Synchronous (unlike /models/compare) -
+    the result set is always LIMIT-bounded, so this doesn't need the
+    background-job/polling machinery a multi-CALL comparison does."""
+    data = request.get_json(silent=True) or {}
+    model_type = (data.get("model_type") or "speed_limits").strip()
+    key_a, key_b = (data.get("key_a") or "").strip(), (data.get("key_b") or "").strip()
+    column = (data.get("column") or "").strip()
+    confirmed = bool(data.get("confirmed"))
+    max_functional_class = data.get("max_functional_class")
+    min_abs_diff = data.get("min_abs_diff")
+    limit = data.get("limit")
+
+    if not key_a or not key_b or not column:
+        return jsonify({"error": "key_a, key_b, and column are required."}), 400
+    if max_functional_class is not None and not isinstance(max_functional_class, (int, float)):
+        return jsonify({"error": "max_functional_class must be a number."}), 400
+    if min_abs_diff is not None and not isinstance(min_abs_diff, (int, float)):
+        return jsonify({"error": "min_abs_diff must be a number."}), 400
+    if limit is not None and not isinstance(limit, int):
+        return jsonify({"error": "limit must be an integer, or omitted for uncapped."}), 400
+
+    chosen, err = _resolve_models_by_keys([key_a, key_b], model_type)
+    if err:
+        return err
+    entry_a, entry_b = chosen
+
+    if model_type == "lanes":
+        result = fetch_lanes_pair_disagreement_map(
+            DEFAULT_PROJECT, entry_a, entry_b,
+            max_functional_class=max_functional_class, min_abs_diff=min_abs_diff,
+            limit=limit, confirmed=confirmed,
+        )
+    else:
+        try:
+            common_columns = list_common_columns(DEFAULT_PROJECT, chosen)
+        except Exception as e:
+            return jsonify({"error": f"Could not verify {column}: {type(e).__name__}: {e}"}), 500
+        if column not in common_columns:
+            return jsonify({"error": f"{column} isn't a common numeric column across these models - refresh and pick again."}), 400
+        result = fetch_pair_disagreement_map(
+            DEFAULT_PROJECT, entry_a, entry_b, column,
+            max_functional_class=max_functional_class, min_abs_diff=min_abs_diff,
+            limit=limit, confirmed=confirmed,
+        )
+    if result["kind"] == "error":
+        return jsonify({"error": result["bq_error"]}), 400
+    return jsonify(result)
+
+
+@app.route("/lanes", methods=["GET"])
+def lanes_page():
+    """The Lanes page - "visualize a selected model (with restrictions on
+    fc, state)" (explicit ask) - mirrors explore.html's own map+filters
+    pattern (a GET form, same full-page-reload convention as Explore/
+    Quality's main filters). State/period/functional-class/direction all
+    come from query params, defaulting to the first available state and
+    its most recently archived period. `#state`/`#year`/`#month` carry
+    those exact element ids so the Model Registry Compare sidebar's
+    existing generic applyActiveModelToPage() (by-ID lookup, no per-page
+    code) can feed a lanes "Use this model" pick into this page for
+    free - same convention the Evaluator/Sign-checker pages already rely
+    on for their own #state/#year/#month fields."""
+    lanes_error = None
+    lanes_states = []
+    lanes_periods = []
+    try:
+        lanes_states = list_lanes_states(DEFAULT_PROJECT)
+    except Exception as e:
+        lanes_error = f"Could not load lanes states: {type(e).__name__}: {e}"
+
+    selected_state = (request.args.get("state") or "").strip().upper()
+    if not selected_state and lanes_states:
+        selected_state = lanes_states[0].state
+
+    if selected_state and not lanes_error:
+        try:
+            lanes_periods = list_lanes_periods(DEFAULT_PROJECT, selected_state)
+        except Exception as e:
+            lanes_error = f"Could not load periods for {selected_state}: {type(e).__name__}: {e}"
+
+    selected_year = (request.args.get("year") or "").strip()
+    selected_month = (request.args.get("month") or "").strip()
+    if not (selected_year and selected_month) and lanes_periods:
+        latest = lanes_periods[-1]  # list_lanes_periods returns them sorted ascending
+        selected_year, selected_month = str(latest.year_num), f"{latest.month_num:02d}"
+
+    return render_template(
+        "lanes.html",
+        lanes_states=[s.to_json() for s in lanes_states],
+        lanes_periods=[p.to_json() for p in lanes_periods],
+        selected_state=selected_state, selected_year=selected_year, selected_month=selected_month,
+        selected_direction=(request.args.get("direction") or "").strip(),
+        selected_max_fc=(request.args.get("max_fc") or "").strip(),
+        lanes_error=lanes_error,
+    )
+
+
+@app.route("/lanes/visualize-data", methods=["GET"])
+def lanes_visualize_data():
+    """Backs the /lanes page's own map - lane_library.fetch_lanes_visualize_points()'s
+    estimate-then-maybe-run shape, same $10 cost-confirm gate as every
+    other real ad-hoc query in this app (see lane_library.py's module
+    docstring). Re-resolves the state+period into a real ModelEntry via
+    list_lanes_tags() rather than trusting a client-supplied table name -
+    same discipline every other model-identifying route here follows."""
+    state = (request.args.get("state") or "").strip().upper()
+    year_s = (request.args.get("year") or "").strip()
+    month_s = (request.args.get("month") or "").strip()
+    if not state or not year_s or not month_s:
+        return jsonify({"error": "state, year, and month are required."}), 400
+    try:
+        year_num, month_num = int(year_s), int(month_s)
+    except ValueError:
+        return jsonify({"error": "year and month must be integers."}), 400
+
+    max_fc_s = (request.args.get("max_fc") or "").strip()
+    direction_s = (request.args.get("direction") or "").strip()
+    confirmed = request.args.get("confirmed") == "1"
+    try:
+        max_fc = float(max_fc_s) if max_fc_s else None
+        direction = int(direction_s) if direction_s else None
+    except ValueError:
+        return jsonify({"error": "max_fc/direction must be numbers."}), 400
+
+    try:
+        entries = list_lanes_tags(DEFAULT_PROJECT, state, year_num, month_num)
+    except Exception as e:
+        return jsonify({"error": f"Could not load the lanes model for {state} {year_num}-{month_num:02d}: {type(e).__name__}: {e}"}), 500
+    if not entries:
+        return jsonify({"error": f"No archived lanes model for {state} {year_num}-{month_num:02d}."}), 404
+
+    result = fetch_lanes_visualize_points(
+        DEFAULT_PROJECT, entries[0], max_functional_class=max_fc, direction=direction, confirmed=confirmed,
+    )
+    if result["kind"] == "error":
+        return jsonify({"error": result["bq_error"]}), 400
+    return jsonify(result)
 
 
 def _validate_quality_custom_text(text: str, base: QualityFilters):

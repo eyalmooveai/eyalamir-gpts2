@@ -1,0 +1,180 @@
+{% extends "layout.html" %}
+{% block extra_head %}
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+{% endblock %}
+{% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / Lanes</p>{% endblock %}
+{% block heading %}Lanes{% endblock %}
+{% block subtitle %}Lane-count results for CO, IL, NC, ND - not yet nationwide{% endblock %}
+{% block content %}
+
+<div class="card">
+  <span class="eyebrow">Selected model</span>
+  <h3 style="margin:0 0 4px;">See it on the map</h3>
+  <p id="lanes-map-message" style="color:var(--muted); font-size:0.82rem; margin:0 0 10px;">Loading&hellip;</p>
+  <div id="lanes-map" style="height:460px; border-radius:8px; border:1px solid var(--border); display:none;"></div>
+  <div id="lanes-map-confirm" style="margin-top:10px;"></div>
+</div>
+
+<div class="card">
+  <span class="eyebrow">Pick a model</span>
+  <h3 style="margin:0 0 4px;">State, period, and filters</h3>
+  <p class="section-intro">
+    number_of_lanes per segment+direction, joined to <code>maps.road_segments_&lt;state&gt;</code> for functional class and position.
+    <a href="#" onclick="document.getElementById('model-lib-tab').click(); return false;">Compare two periods of this state in the Models panel &rarr;</a>
+  </p>
+  <form id="lanes-filters-form" method="get" action="/lanes">
+    <div class="row-2">
+      <div>
+        <label for="state">State</label>
+        <select id="state" name="state">
+          {% for s in lanes_states %}<option value="{{ s.state }}" {% if s.state == selected_state %}selected{% endif %}>{{ s.state }} ({{ s.run_count }} period{{ '' if s.run_count == 1 else 's' }})</option>{% endfor %}
+          {% if not lanes_states %}<option value="" selected>No lanes states archived yet</option>{% endif %}
+        </select>
+      </div>
+      <div>
+        <label for="lanes-period">Period</label>
+        <select id="lanes-period" onchange="lanesPeriodChanged(this)">
+          {% for p in lanes_periods %}
+            <option value="{{ p.year_num }}-{{ '%02d'|format(p.month_num) }}" data-year="{{ p.year_num }}" data-month="{{ '%02d'|format(p.month_num) }}"
+              {% if p.year_num|string == selected_year and '%02d'|format(p.month_num) == selected_month %}selected{% endif %}>
+              {{ p.year_num }}-{{ '%02d'|format(p.month_num) }}
+            </option>
+          {% endfor %}
+          {% if not lanes_periods %}<option value="">No archived periods for this state</option>{% endif %}
+        </select>
+        <input type="hidden" id="year" name="year" value="{{ selected_year }}">
+        <input type="hidden" id="month" name="month" value="{{ selected_month }}">
+      </div>
+    </div>
+    <div class="row-2">
+      <div>
+        <label for="max_fc">Max functional class (blank = any)</label>
+        <input type="number" id="max_fc" name="max_fc" value="{{ selected_max_fc }}" min="1" step="1" placeholder="e.g. 2 for major roads">
+      </div>
+      <div>
+        <label for="direction">Direction (blank = both)</label>
+        <select id="direction" name="direction">
+          <option value="" {% if not selected_direction %}selected{% endif %}>Both</option>
+          <option value="0" {% if selected_direction == '0' %}selected{% endif %}>0</option>
+          <option value="1" {% if selected_direction == '1' %}selected{% endif %}>1</option>
+        </select>
+      </div>
+    </div>
+    <button type="submit">Show</button>
+  </form>
+  {% if lanes_error %}<p class="badge err" style="display:inline-block; margin-top:10px;">{{ lanes_error }}</p>{% endif %}
+</div>
+
+<script>
+(function () {
+  // The visible "Period" picker is one combined year-month dropdown (the
+  // set of archived periods per state is sparse and not a clean
+  // year x month cross-product - CO has 06/07, ND has 07/10 - so two
+  // independent year/month pickers could let someone submit a
+  // combination that was never archived). It writes into the hidden
+  // #year/#month fields the form actually submits, and that the Model
+  // Registry Compare sidebar's existing generic applyActiveModelToPage()
+  // already knows how to feed by element id (same #state/#year/#month
+  // convention the Evaluator/Sign-checker pages use) - "Use this model"
+  // on a lanes entry works here with no page-specific wiring beyond
+  // these two hidden inputs existing.
+  window.lanesPeriodChanged = function (sel) {
+    const opt = sel.options[sel.selectedIndex];
+    const yearEl = document.getElementById('year');
+    const monthEl = document.getElementById('month');
+    yearEl.value = opt.dataset.year || '';
+    monthEl.value = opt.dataset.month || '';
+    // A manual .value= assignment never fires 'change' - dispatch one so
+    // the sidebar's own "user edited a fed field by hand" listener (see
+    // _model_library_sidebar.html) still clears any stale active-model
+    // claim the way it would for a directly-edited field.
+    yearEl.dispatchEvent(new Event('change'));
+  };
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  const msgEl = document.getElementById('lanes-map-message');
+  const mapEl = document.getElementById('lanes-map');
+  const confirmEl = document.getElementById('lanes-map-confirm');
+  const state = {{ selected_state|tojson }};
+  const year = {{ selected_year|tojson }};
+  const month = {{ selected_month|tojson }};
+
+  if (!state || !year || !month) {
+    msgEl.textContent = 'Pick a state and period with at least one archived lanes model.';
+  } else {
+    loadLanesMap(false);
+  }
+
+  function loadLanesMap(confirmed) {
+    const params = new URLSearchParams({ state, year, month });
+    const maxFc = document.getElementById('max_fc').value.trim();
+    const direction = document.getElementById('direction').value;
+    if (maxFc) params.set('max_fc', maxFc);
+    if (direction) params.set('direction', direction);
+    if (confirmed) params.set('confirmed', '1');
+
+    msgEl.textContent = confirmed ? 'Running…' : 'Estimating cost…';
+    confirmEl.innerHTML = '';
+
+    fetch(`/lanes/visualize-data?${params.toString()}`)
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          msgEl.textContent = 'Could not load: ' + (data.error || 'unknown error');
+          return;
+        }
+        if (data.kind === 'cost_estimate') {
+          const gbText = data.gb < 0.01 ? '<0.01 GB' : `~${data.gb.toFixed(data.gb < 1 ? 3 : 1)} GB`;
+          const costText = data.cost_usd < 0.01 ? '<$0.0001' : `~$${data.cost_usd.toFixed(4)}`;
+          msgEl.textContent = '';
+          confirmEl.innerHTML = `
+            <span class="badge warn" style="display:inline-block;">Estimated ${gbText} / ${costText} - confirm to run</span>
+            <button type="button" class="btn-secondary" style="margin-left:6px;">Yes, run it</button>`;
+          confirmEl.querySelector('button').onclick = () => loadLanesMap(true);
+          return;
+        }
+
+        const points = data.points || [];
+        const truncNote = data.truncated ? ` (showing the first ${data.row_limit.toLocaleString()} by functional class)` : '';
+        msgEl.textContent = points.length
+          ? `${points.length.toLocaleString()} segment${points.length === 1 ? '' : 's'}${truncNote} · ${data.gb < 0.01 ? '<0.01' : data.gb.toFixed(2)} GB / $${data.cost_usd.toFixed(4)}`
+          : 'No segments match these filters.';
+        if (!points.length) { mapEl.style.display = 'none'; return; }
+        if (typeof L === 'undefined') { msgEl.textContent += ' (Map library failed to load.)'; return; }
+
+        mapEl.style.display = 'block';
+        mapEl.innerHTML = '';
+        const map = L.map('lanes-map', { scrollWheelZoom: false });
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+        const layer = L.layerGroup().addTo(map);
+        const lanesCounts = points.map(p => p.number_of_lanes).filter(n => typeof n === 'number');
+        const minLanes = lanesCounts.length ? Math.min(...lanesCounts) : 1;
+        const maxLanes = lanesCounts.length ? Math.max(...lanesCounts) : 1;
+        const accent = getComputedStyle(document.documentElement).getPropertyValue('--moove-teal').trim() || '#00b5ad';
+        const coords = [];
+        points.forEach(p => {
+          const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
+          if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+          coords.push([lat, lon]);
+          const frac = maxLanes > minLanes ? (p.number_of_lanes - minLanes) / (maxLanes - minLanes) : 0.5;
+          const radius = 4 + frac * 10;
+          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: accent, fillOpacity: 0.75 });
+          const bits = [`<strong>${escapeHtml(p.street_name || p.segment_id)}</strong>`];
+          bits.push(`${p.number_of_lanes} lane${p.number_of_lanes === 1 ? '' : 's'} · direction ${p.direction}`);
+          if (p.functional_class != null) bits.push(`FC ${p.functional_class}`);
+          bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
+          marker.bindPopup(bits.join('<br>'));
+          marker.addTo(layer);
+        });
+        setTimeout(() => map.invalidateSize(), 0);
+        if (coords.length) map.fitBounds(coords, { padding: [24, 24], maxZoom: 14 });
+      })
+      .catch(err => { msgEl.textContent = 'Could not load: ' + err.message; });
+  }
+})();
+</script>
+{% endblock %}
