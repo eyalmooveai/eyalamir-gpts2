@@ -889,7 +889,7 @@
           <label>Min |diff| <input type="number" id="mlib-map-diff-${idx}" style="width:64px;" step="any" placeholder="any"></label>
           <label>Limit <input type="number" id="mlib-map-limit-${idx}" style="width:76px;" value="${MAP_POINTS_DEFAULT_LIMIT}"></label>
           <label><input type="checkbox" id="mlib-map-uncapped-${idx}" onchange="document.getElementById('mlib-map-limit-${idx}').disabled = this.checked"> uncapped</label>
-          <button type="button" class="btn-secondary" id="mlib-map-btn-${idx}" onclick="runPairMap(${idx}, ${JSON.stringify(p.key_a)}, ${JSON.stringify(p.key_b)}, ${JSON.stringify(column)})">Plot on map</button>
+          <button type="button" class="btn-secondary" id="mlib-map-btn-${idx}" onclick="runPairMap(${idx}, ${escapeHtml(JSON.stringify(p.key_a))}, ${escapeHtml(JSON.stringify(p.key_b))}, ${escapeHtml(JSON.stringify(column))})">Plot on map</button>
         </div>
         <div id="mlib-map-status-${idx}" style="margin-top:6px;"></div>
         <div id="mlib-map-canvas-${idx}" style="display:none; height:320px; margin-top:8px; border-radius:6px;"></div>
