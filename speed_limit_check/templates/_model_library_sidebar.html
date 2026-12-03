@@ -3,12 +3,36 @@
   (not a per-page template) so it shows on every page without touching
   every existing route/template. A fixed-position overlay panel (not
   part of .wrap's centered flow) implementing a 4-step cascading picker
-  - state -> period -> 2-3 tags -> a shared numeric column - each step
-  scoped to what the previous step narrowed to, so this panel never
-  lists the full calc_archive.model_registry_results table (see
-  model_library.py's module docstring for why that matters at scale).
-  Backed by /models/states, /models/periods, /models/tags,
-  /models/columns, /models/compare.
+  - state -> one or more periods -> 2-3 tags (from any of those periods)
+  -> a shared numeric column - each step scoped to what the previous
+  step narrowed to, so this panel never lists the full
+  calc_archive.model_registry_results table (see model_library.py's
+  module docstring for why that matters at scale). Backed by
+  /models/states, /models/periods, /models/tags, /models/columns,
+  /models/compare.
+
+  **Step 2 (period) is multi-select, not single-select** - a real,
+  explicitly reported limitation: a user looking at this exact panel
+  ("Model Registry Compare, pick a state then narrow down") asked why
+  they couldn't compare AR's 2026-09 model against its 2026-10 model -
+  clicking a second period pill used to just REPLACE the first
+  selection (chosen.year_num/month_num were single scalars), so step 3
+  could only ever list one period's tags at a time; there was no way to
+  get both months' models into the same 2-3-model comparison at all.
+  Fixed by making chosen.periods an array (togglePeriod() toggles
+  membership, same interaction step 3's own checkboxes already use) and
+  chosen.keys hold full ModelEntry.key strings instead of bare tag
+  names (a bare tag name like "avgspeed_only" isn't unique anymore once
+  step 3 can list models merged from more than one period -
+  loadTagsForSelectedPeriods() fetches/merges every selected period's
+  tags, keyed and deduplicated by ModelEntry.key). The backend side of
+  this fix lives in model_library.list_common_columns() (now a
+  same-period fast path via the deployed procedure, plus a cross-period
+  fallback computed directly via INFORMATION_SCHEMA - see its own
+  docstring for why the procedure alone can't handle this) and
+  app.py's _resolve_models_by_keys (replacing /models/columns' and
+  /models/compare's old assumption that every selected model shared one
+  caller-supplied state/year_num/month_num).
 
   Also the ONE place that feeds a chosen model into every other tab
   ("that sidebar should feed all the tabs in this app" - explicit): a
@@ -124,7 +148,7 @@
   <span class="eyebrow">Model Registry Compare</span>
   <h3>Pick a state, then narrow down</h3>
   <p class="section-intro" style="margin:-2px 0 0;">
-    State &rarr; period &rarr; 2-3 archived runs &rarr; a shared column. "Use" feeds any one model into this tab's (and every other tab's) data source.
+    State &rarr; one or more periods &rarr; 2-3 archived runs &rarr; a shared column. "Use" feeds any one model into this tab's (and every other tab's) data source.
   </p>
   <div id="model-lib-active" style="display:none; margin:10px 0 0;"></div>
 
@@ -148,12 +172,13 @@
     <div class="model-lib-step-head" onclick="toggleStepBody('period')">
       <div class="model-lib-step-num">2</div>
       <div>
-        <div class="model-lib-step-title">Period</div>
+        <div class="model-lib-step-title">Period(s)</div>
         <div class="model-lib-step-sub" id="mlib-period-sub">Pick a state first</div>
       </div>
       <div class="model-lib-step-chip" id="mlib-period-chip"></div>
     </div>
     <div class="model-lib-step-body" id="mlib-period-body">
+      <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0;">Pick one, or several to compare models across periods (e.g. last month vs. this month).</p>
       <div class="model-lib-pill-row" id="mlib-period-list"></div>
     </div>
   </div>
@@ -219,10 +244,20 @@
     WI:"Wisconsin",WY:"Wyoming",US:"United States (nationwide)",
   };
 
-  // chosen narrows as each step resolves; reset() clears from a given step onward
-  let chosen = { state: null, year_num: null, month_num: null, tags: [], column: null };
+  // chosen narrows as each step resolves; reset() clears from a given step onward.
+  // `periods` is multi-select (array of "YYYY-MM" period keys, see step 2) -
+  // specifically so a comparison CAN span more than one archived period of
+  // the same state (e.g. AR 2026-09 vs. 2026-10: real user report, the
+  // original single-select period step made this impossible - picking a
+  // second period just replaced the first, so step 3 could never list both
+  // months' tags at once). `keys` (step 3) holds ModelEntry.key strings, not
+  // bare tag names - a bare tag name isn't unique once entries can come from
+  // more than one period (the same tag archived in both Sep and Oct is two
+  // DIFFERENT models, not a duplicate).
+  let chosen = { state: null, periods: [], keys: [], column: null };
   let allStates = [];
-  let currentTagEntries = []; // step 3's fetched models - also what "Use" looks a key up in
+  let tagsByPeriod = {}; // period key -> that period's fetched ModelEntry list (loaded lazily, kept so re-toggling a period doesn't refetch)
+  let currentTagEntries = []; // step 3's merged list across every selected period - also what "Use" looks a key up in
 
   // --- step chrome (locked/active/done, collapse) --------------------
 
@@ -442,21 +477,37 @@
   }
 
   function selectState(state) {
-    chosen = { state, year_num: null, month_num: null, tags: [], column: null };
+    chosen = { state, periods: [], keys: [], column: null };
+    tagsByPeriod = {};
+    currentTagEntries = [];
     document.getElementById('mlib-state-search').value = '';
     setChip('state', `<span class="model-lib-chip">${escapeHtml(state)}</span>${changeLink('state', 'changeState')}`);
     setStepStatus('state', 'done');
     loadPeriods(state);
   }
   window.changeState = function () {
-    chosen = { state: null, year_num: null, month_num: null, tags: [], column: null };
+    chosen = { state: null, periods: [], keys: [], column: null };
+    tagsByPeriod = {};
+    currentTagEntries = [];
     setStepStatus('state', 'active');
     setChip('state', '');
     ['period', 'tags', 'column'].forEach(n => { setStepStatus(n, 'locked'); setChip(n, ''); });
     closeModelCompareModal();
   };
 
-  // --- step 2: period ----------------------------------------------------
+  // --- step 2: period (multi-select) --------------------------------------
+  // Picking more than one period here is what lets step 3 list models from
+  // several archived periods at once - e.g. picking both 2026-09 and
+  // 2026-10 for AR, then checking one model from each, compares across
+  // months. A single click used to REPLACE the selection (radio-style);
+  // now it TOGGLES membership, same interaction step 3's own checkboxes
+  // already use.
+
+  function renderPeriodPills() {
+    document.querySelectorAll('#mlib-period-list .model-lib-pill').forEach(el => {
+      el.classList.toggle('selected', chosen.periods.includes(el.dataset.key));
+    });
+  }
 
   function loadPeriods(state) {
     document.getElementById('mlib-period-sub').textContent = `Loading periods for ${state}...`;
@@ -468,49 +519,106 @@
           return;
         }
         const periods = data.periods || [];
-        document.getElementById('mlib-period-sub').textContent = `Periods archived for ${state}`;
+        document.getElementById('mlib-period-sub').textContent = `Periods archived for ${state} - pick one, or more than one to compare across periods`;
         document.getElementById('mlib-period-list').innerHTML = periods.map(p => `
-          <button type="button" class="model-lib-pill" data-key="${p.key}" ${p.comparable ? '' : 'disabled title="Only one tag archived - nothing to compare"'}>
+          <button type="button" class="model-lib-pill" data-key="${p.key}">
             ${p.key} (${p.tag_count})
           </button>`).join('') || '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No periods archived for this state.</p>';
         document.querySelectorAll('#mlib-period-list .model-lib-pill').forEach(el => {
-          el.addEventListener('click', () => selectPeriod(el.dataset.key));
+          el.addEventListener('click', () => togglePeriod(el.dataset.key));
         });
         setStepStatus('period', 'active');
       })
       .catch(err => { document.getElementById('mlib-period-sub').textContent = `Could not load periods: ${err.message}`; });
   }
 
-  function selectPeriod(key) {
-    const [y, m] = key.split('-').map(Number);
-    chosen.year_num = y; chosen.month_num = m; chosen.tags = []; chosen.column = null;
-    document.querySelectorAll('#mlib-period-list .model-lib-pill').forEach(el => el.classList.toggle('selected', el.dataset.key === key));
-    setChip('period', `<span class="model-lib-chip">${key}</span>${changeLink('period', 'changePeriod')}`);
-    setStepStatus('period', 'done');
-    loadTags(chosen.state, y, m);
+  function togglePeriod(key) {
+    const idx = chosen.periods.indexOf(key);
+    if (idx >= 0) {
+      chosen.periods.splice(idx, 1);
+      // Drop any already-checked step-3 models that belonged ONLY to the
+      // period just removed - they're no longer part of the list being
+      // shown, so leaving them "selected" would silently compare a model
+      // that's no longer visible.
+      const stillVisible = new Set();
+      chosen.periods.forEach(pk => (tagsByPeriod[pk] || []).forEach(m => stillVisible.add(m.key)));
+      chosen.keys = chosen.keys.filter(k => stillVisible.has(k));
+    } else {
+      chosen.periods.push(key);
+    }
+    renderPeriodPills();
+    chosen.column = null;
+    closeModelCompareModal();
+
+    if (chosen.periods.length === 0) {
+      document.getElementById('mlib-step-period').classList.remove('done');
+      setChip('period', '');
+      currentTagEntries = [];
+      renderTags();
+      setStepStatus('tags', 'locked'); setChip('tags', '');
+      setStepStatus('column', 'locked'); setChip('column', '');
+      return;
+    }
+    // Even when periods stay non-empty, removing one may have just
+    // dropped chosen.keys below 2 (if a checked model belonged only to
+    // the period removed) - loadTagsForSelectedPeriods() below re-derives
+    // the tags chip/column state from whatever chosen.keys ends up being.
+    setChip('period', `<span class="model-lib-chip">${escapeHtml(chosen.periods.join(', '))}</span>${changeLink('period', 'changePeriod')}`);
+    // "done" styling only (green step number), same as step 3's own
+    // "2 is a minimum, not a finish line" pattern below - one period is
+    // enough to proceed, but the pill row must stay visible/clickable so a
+    // second (or third) period can still be added, not collapsed away by
+    // setStepStatus(..., 'done').
+    document.getElementById('mlib-step-period').classList.remove('locked');
+    document.getElementById('mlib-step-period').classList.add('done');
+    loadTagsForSelectedPeriods();
   }
+
   window.changePeriod = function () {
-    chosen.year_num = null; chosen.month_num = null; chosen.tags = []; chosen.column = null;
+    chosen.periods = []; chosen.keys = []; chosen.column = null;
+    tagsByPeriod = {};
+    currentTagEntries = [];
+    renderPeriodPills();
+    document.getElementById('mlib-step-period').classList.remove('done');
     setStepStatus('period', 'active'); setChip('period', '');
     ['tags', 'column'].forEach(n => { setStepStatus(n, 'locked'); setChip(n, ''); });
+    renderTags();
     closeModelCompareModal();
   };
 
-  // --- step 3: models (tags) -----------------------------------------------
+  // --- step 3: models (tags, merged across every selected period) --------
 
-  function loadTags(state, year_num, month_num) {
-    document.getElementById('mlib-tags-sub').textContent = `Loading models for ${state} ${year_num}-${String(month_num).padStart(2, '0')}...`;
-    fetch(`/models/tags?state=${encodeURIComponent(state)}&year_num=${year_num}&month_num=${month_num}`)
-      .then(r => r.json().then(data => ({ ok: r.ok, data })))
-      .then(({ ok, data }) => {
-        if (!ok || data.error) {
-          document.getElementById('mlib-tags-sub').textContent = data.error || 'Could not load models.';
-          return;
+  function loadTagsForSelectedPeriods() {
+    const periodsLabel = chosen.periods.join(', ');
+    document.getElementById('mlib-tags-sub').textContent = `Loading models for ${chosen.state} ${periodsLabel}...`;
+    const toFetch = chosen.periods.filter(pk => !tagsByPeriod[pk]);
+    Promise.all(toFetch.map(pk => {
+      const [y, m] = pk.split('-').map(Number);
+      return fetch(`/models/tags?state=${encodeURIComponent(chosen.state)}&year_num=${y}&month_num=${m}`)
+        .then(r => r.json().then(data => ({ ok: r.ok, data, pk })));
+    }))
+      .then(results => {
+        let firstError = null;
+        for (const { ok, data, pk } of results) {
+          if (!ok || data.error) {
+            tagsByPeriod[pk] = []; // don't let one bad period block the rest of the merge
+            firstError = firstError || data.error || 'Could not load models.';
+            continue;
+          }
+          tagsByPeriod[pk] = data.models || [];
         }
-        currentTagEntries = data.models || [];
-        document.getElementById('mlib-tags-sub').textContent = `Archived for ${state} ${year_num}-${String(month_num).padStart(2, '0')}`;
+        currentTagEntries = [];
+        chosen.periods.forEach(pk => (tagsByPeriod[pk] || []).forEach(m => currentTagEntries.push(m)));
+        document.getElementById('mlib-tags-sub').textContent = firstError
+          ? `${firstError} (showing what did load)`
+          : `Archived for ${chosen.state} ${periodsLabel}`;
         renderTags();
         setStepStatus('tags', 'active');
+        // Removing a period can drop a previously-checked model out of
+        // chosen.keys (see togglePeriod) - re-derive the tags chip/
+        // column state from whatever chosen.keys ends up being, not just
+        // leave it showing a stale chip for a model no longer checked.
+        syncTagsStepFromChosenKeys();
       })
       .catch(err => { document.getElementById('mlib-tags-sub').textContent = `Could not load models: ${err.message}`; });
   }
@@ -524,9 +632,9 @@
   function renderTags() {
     document.getElementById('mlib-tags-list').innerHTML = currentTagEntries.map(m => `
       <div class="model-lib-row">
-        <input type="checkbox" id="mlib-tag-${m.key}" value="${escapeHtml(m.tag)}" onchange="onTagCheck(this)">
+        <input type="checkbox" id="mlib-tag-${m.key}" value="${escapeHtml(m.key)}" ${chosen.keys.includes(m.key) ? 'checked' : ''} onchange="onTagCheck(this)">
         <label for="mlib-tag-${m.key}">
-          ${escapeHtml(m.tag)}
+          ${escapeHtml(m.label)}
           <span class="model-lib-meta">
             created ${formatArchivedAt(m.archived_at)} &middot;
             ${m.error_rate != null ? 'error rate ' + (m.error_rate * 100).toFixed(1) + '% · ' : ''}${(m.rows_total || 0).toLocaleString()} rows
@@ -535,24 +643,27 @@
           <code class="model-lib-table">${escapeHtml(m.archived_details_table || '(no details table)')}</code>
         </label>
         <button type="button" class="btn-secondary model-lib-use-btn" onclick="useModelEverywhere('${m.key}')" title="Use this model's table in every tab">Use</button>
-      </div>`).join('') || '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No models archived for this period.</p>';
+      </div>`).join('') || '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No models archived for the selected period(s).</p>';
+    document.querySelectorAll('#mlib-tags-list input[type="checkbox"]').forEach(cb => {
+      if (!chosen.keys.includes(cb.value)) cb.disabled = chosen.keys.length >= 3;
+    });
   }
 
-  window.onTagCheck = function (input) {
-    const tag = input.value;
-    if (input.checked) {
-      if (chosen.tags.length >= 3) { input.checked = false; return; }
-      chosen.tags.push(tag);
-    } else {
-      chosen.tags = chosen.tags.filter(t => t !== tag);
-    }
-    document.querySelectorAll('#mlib-tags-list input[type="checkbox"]').forEach(cb => {
-      if (!chosen.tags.includes(cb.value)) cb.disabled = chosen.tags.length >= 3;
-    });
+  // Identified by ModelEntry.key now, not the bare tag name - a tag name
+  // alone isn't unique once step 3 can list models merged from more than
+  // one period (the same tag re-archived in both Sep and Oct is two
+  // DIFFERENT models to pick between, not one duplicate checkbox).
+  // Shared by onTagCheck (a manual check/uncheck) AND togglePeriod
+  // (removing a period can drop a previously-checked model out of
+  // chosen.keys entirely, if it belonged only to the removed period) -
+  // both need the exact same "re-derive the tags chip/done-styling,
+  // reload step 4's columns if still >=2, else lock step 4" reaction to
+  // chosen.keys changing, not just the checkbox-click case.
+  function syncTagsStepFromChosenKeys() {
     chosen.column = null;
     closeModelCompareModal();
-    if (chosen.tags.length >= 2) {
-      setChip('tags', `<span class="model-lib-chip">${escapeHtml(chosen.tags.join(' · '))}</span>${changeLink('tags', 'changeTags')}`);
+    if (chosen.keys.length >= 2) {
+      setChip('tags', `<span class="model-lib-chip">${escapeHtml(chosenLabels().join(' · '))}</span>${changeLink('tags', 'changeTags')}`);
       // "done" styling only (green step number) - deliberately NOT
       // setStepStatus(..., 'done'), which also collapses the step body:
       // 2 is the MINIMUM here, not the finish line (up to 3 is valid),
@@ -566,9 +677,23 @@
       setStepStatus('column', 'locked');
       setChip('column', '');
     }
+  }
+
+  window.onTagCheck = function (input) {
+    const key = input.value;
+    if (input.checked) {
+      if (chosen.keys.length >= 3) { input.checked = false; return; }
+      chosen.keys.push(key);
+    } else {
+      chosen.keys = chosen.keys.filter(k => k !== key);
+    }
+    document.querySelectorAll('#mlib-tags-list input[type="checkbox"]').forEach(cb => {
+      if (!chosen.keys.includes(cb.value)) cb.disabled = chosen.keys.length >= 3;
+    });
+    syncTagsStepFromChosenKeys();
   };
   window.changeTags = function () {
-    chosen.tags = []; chosen.column = null;
+    chosen.keys = []; chosen.column = null;
     document.querySelectorAll('#mlib-tags-list input[type="checkbox"]').forEach(cb => { cb.checked = false; cb.disabled = false; });
     setStepStatus('tags', 'active'); setChip('tags', '');
     setStepStatus('column', 'locked'); setChip('column', '');
@@ -577,10 +702,15 @@
 
   // --- step 4: column ---------------------------------------------------
 
+  function chosenLabels() {
+    return chosen.keys.map(k => (currentTagEntries.find(m => m.key === k) || {}).label || k);
+  }
+
   function loadColumns() {
-    document.getElementById('mlib-column-sub').textContent = `Loading columns common to ${chosen.tags.join(', ')}...`;
-    const params = new URLSearchParams({ state: chosen.state, year_num: chosen.year_num, month_num: chosen.month_num });
-    chosen.tags.forEach(t => params.append('tag', t));
+    const labels = chosenLabels();
+    document.getElementById('mlib-column-sub').textContent = `Loading columns common to ${labels.join(', ')}...`;
+    const params = new URLSearchParams();
+    chosen.keys.forEach(k => params.append('key', k));
     fetch(`/models/columns?${params.toString()}`)
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {
@@ -599,7 +729,7 @@
           return;
         }
         const columns = data.columns || [];
-        document.getElementById('mlib-column-sub').textContent = `Common to ${chosen.tags.join(', ')}`;
+        document.getElementById('mlib-column-sub').textContent = `Common to ${labels.join(', ')}`;
         document.getElementById('mlib-column-list').innerHTML = columns.map(c => `
           <button type="button" class="model-lib-pill" data-col="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')
           || '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No common numeric column across these models.</p>';
@@ -763,7 +893,7 @@
   }
 
   window.runModelCompare = function () {
-    if (chosen.tags.length < 2 || !chosen.column) return;
+    if (chosen.keys.length < 2 || !chosen.column) return;
 
     // Links the comparison to the main page, right as Compare is clicked -
     // "nothing changed on the main page" was explicit live feedback.
@@ -777,7 +907,7 @@
     // saying what's selected and offering one real click ("show it here")
     // to both apply AND reload - the honest version of "linked to the
     // page" that doesn't lie about what's currently displayed.
-    const firstEntry = currentTagEntries.find(m => m.tag === chosen.tags[0]);
+    const firstEntry = currentTagEntries.find(m => m.key === chosen.keys[0]);
     if (firstEntry) {
       setActiveModel(firstEntry, chosen.column);
       applyActiveModelToPage();
@@ -791,17 +921,17 @@
     btn.disabled = true;
     modal.hidden = false;
     lastCompareResult = null;
-    const pairsTotal = chosen.tags.length * (chosen.tags.length - 1) / 2;
+    const pairsTotal = chosen.keys.length * (chosen.keys.length - 1) / 2;
     renderCompareRunning(body, { pairs_total: pairsTotal, pairs_done: 0, gb: 0, cost_usd: 0 }, pairsTotal);
 
-    const keys = chosen.tags.map(tag => currentTagEntries.find(m => m.tag === tag).key);
+    // keys alone are enough now - each one already carries its own
+    // state/year/month (see model_library.ModelEntry.key), so the request
+    // no longer needs a single shared state/year_num/month_num the way it
+    // did before cross-period comparisons were supported.
     fetch('/models/compare', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        state: chosen.state, year_num: chosen.year_num, month_num: chosen.month_num,
-        keys, column: chosen.column,
-      }),
+      body: JSON.stringify({ keys: chosen.keys, column: chosen.column }),
     })
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {

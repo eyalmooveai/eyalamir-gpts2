@@ -1,7 +1,20 @@
 """The Model Registry Compare panel: browse `calc_archive.model_registry_results`
 (via BigQuery's own `calc.model_registry_list_*`/`compare_models`
-procedures) by state, then period, then pick 2-3 archived tags to
-compare on a shared numeric column.
+procedures) by state, then one or more periods, then pick 2-3 archived
+tags (from any of those periods) to compare on a shared numeric column.
+
+Step 2 (period) is multi-select, specifically so a comparison CAN span
+more than one archived period of the same state (e.g. AR 2026-09 vs.
+2026-10) - the original single-select version of step 2 made that
+impossible (confirmed real user report: picking a second period just
+replaced the first, so step 3 could never list both months' tags at
+once). `compare_models()`/`_submit_compare_pair_job()` already pass each
+side's OWN state/year_num/month_num independently to
+calc.model_registry_compare_models, so a cross-period pair was already
+supported at that layer; the only code that assumed a single shared
+period across every selected model was list_common_columns() (see its
+own docstring for the two-path fix) and app.py's /models/columns and
+/models/compare routes (see app.py's _resolve_models_by_keys).
 
 Each step narrows the next so nothing ever lists the full registry table -
 this matters once it grows past thousands of rows, which is exactly why
@@ -428,20 +441,55 @@ def find_model(models: list[ModelEntry], key: str) -> Optional[ModelEntry]:
 
 def list_common_columns(project: str, entries: list[ModelEntry]) -> list[str]:
     """Step 4's options - numeric columns common to every given model's
-    archived_details_table. Calls the now-deployed
-    calc.model_registry_list_common_columns for the raw common-column-
-    name intersection (confirmed live via calc.INFORMATION_SCHEMA.ROUTINES -
-    an earlier version of this module computed that intersection itself
-    because the procedure didn't exist yet; it does now, so this calls
-    it instead of duplicating its UNION ALL/HAVING COUNT(DISTINCT...)
-    logic). That procedure returns every common column regardless of
-    type (here_segment_id, geom, street_name, ... included), so this
-    narrows the result to numeric types with one more
-    INFORMATION_SCHEMA.COLUMNS query against a single resolved table -
-    every archived_details_table in the same pipeline family shares the
-    same column types, so checking just one is enough."""
+    archived_details_table.
+
+    Two paths, because `calc.model_registry_list_common_columns`'s own
+    signature (@p_state, @p_year_num, @p_month_num, @p_tags) takes a
+    SINGLE scalar state+period, not one per tag - it was built (like
+    list_tags) around this panel's original state -> ONE period -> tags
+    design, from back when step 2 only ever let you pick one period at
+    a time. That assumption broke a real, explicitly reported case:
+    comparing two different months of the SAME state (e.g. AR 2026-09
+    vs. 2026-10) - step 2 was a single-select, so step 3 could only ever
+    list one period's tags, and there was no way to get both months'
+    models into one 2-3-model selection at all. Step 2 is multi-select
+    now (see _model_library_sidebar.html), so `entries` here can
+    legitimately span more than one (state, year_num, month_num) - this
+    function has to handle that, not just the single-period case the
+    procedure call was written for.
+
+    - **Same period (the common case, and everything before this fix)**:
+      unchanged - still calls the deployed procedure for the raw
+      common-column-name intersection (confirmed live via
+      calc.INFORMATION_SCHEMA.ROUTINES; an earlier version of this
+      module computed that intersection itself before the procedure
+      existed - don't revert to that for this path, the procedure stays
+      the source of truth here), narrowed to numeric types via one
+      INFORMATION_SCHEMA.COLUMNS query against a single resolved table
+      (every archived_details_table in the same pipeline family shares
+      the same column types, so checking just one is enough).
+    - **Cross-period** (entries don't all share one (state, year_num,
+      month_num)): the procedure can't be called meaningfully at all
+      (which single period's tags would it even check?), so this
+      instead computes the numeric-common-column intersection directly -
+      one INFORMATION_SCHEMA.COLUMNS query per distinct dataset (grouped
+      by table_name, filtered to _COMPARABLE_DATA_TYPES, keeping only
+      columns present in literally every one of entries' own distinct
+      archived_details_table), then the exact same final
+      _METRIC_COLUMNS filter either path applies. Metadata-only, so this
+      is cheap regardless of how many distinct tables/periods are
+      involved - same INFORMATION_SCHEMA.COLUMNS this module already
+      queries for the same-period path's own type check, just over more
+      than one table at once."""
     if not entries:
         return []
+    same_period = len({(e.state, e.year_num, e.month_num) for e in entries}) == 1
+    if same_period:
+        return _list_common_columns_same_period(project, entries)
+    return _list_common_columns_cross_period(project, entries)
+
+
+def _list_common_columns_same_period(project: str, entries: list[ModelEntry]) -> list[str]:
     state, year_num, month_num = entries[0].state, entries[0].year_num, entries[0].month_num
     tags = [e.tag for e in entries]
     rows = _call_rows(
@@ -472,6 +520,45 @@ def list_common_columns(project: str, entries: list[ModelEntry]) -> list[str]:
         if r.column_name in common_names and r.data_type in _COMPARABLE_DATA_TYPES
         and r.column_name in _METRIC_COLUMNS
     )
+
+
+def _list_common_columns_cross_period(project: str, entries: list[ModelEntry]) -> list[str]:
+    table_refs = {e.archived_details_table for e in entries if e.archived_details_table}
+    if not table_refs:
+        return []
+    by_dataset: dict[str, set[str]] = {}
+    for ref in table_refs:
+        dataset_id, table_id = ref.split(".", 1)
+        by_dataset.setdefault(dataset_id, set()).add(table_id)
+
+    client = bigquery.Client(project=project)
+    # A column only counts once it's shown up (with a comparable type) in
+    # EVERY dataset group - HAVING COUNT(DISTINCT table_name) = the
+    # number of tables queried already enforces "every table within this
+    # dataset"; col_dataset_hits then enforces "every dataset group too"
+    # (in practice there's only ever one, calc_archive, but this doesn't
+    # assume that).
+    col_dataset_hits: dict[str, int] = {}
+    for dataset_id, table_ids in by_dataset.items():
+        rows = client.query(
+            f"""
+            SELECT column_name
+            FROM `{project}.{dataset_id}`.INFORMATION_SCHEMA.COLUMNS
+            WHERE table_name IN UNNEST(@p_tables) AND data_type IN UNNEST(@p_types)
+            GROUP BY column_name
+            HAVING COUNT(DISTINCT table_name) = @p_table_count
+            """,
+            job_config=bigquery.QueryJobConfig(query_parameters=[
+                bigquery.ArrayQueryParameter("p_tables", "STRING", sorted(table_ids)),
+                bigquery.ArrayQueryParameter("p_types", "STRING", sorted(_COMPARABLE_DATA_TYPES)),
+                bigquery.ScalarQueryParameter("p_table_count", "INT64", len(table_ids)),
+            ]),
+        ).result()
+        for r in rows:
+            col_dataset_hits[r.column_name] = col_dataset_hits.get(r.column_name, 0) + 1
+
+    common = {c for c, hits in col_dataset_hits.items() if hits == len(by_dataset)}
+    return sorted(c for c in common if c in _METRIC_COLUMNS)
 
 
 @dataclasses.dataclass

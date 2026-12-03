@@ -1533,10 +1533,62 @@ def models_periods():
     return jsonify({"periods": [p.to_json() for p in periods]})
 
 
+def _resolve_models_by_keys(keys):
+    """Resolves a list of ModelEntry.key strings ("tag|state|year_num|
+    month_num") into real ModelEntry objects - the shared helper
+    /models/columns and /models/compare both use now that step 2 (period)
+    is multi-select, so a selection can span more than one archived
+    period of the same state (e.g. AR 2026-09 vs. 2026-10).
+
+    Previously both routes took a single caller-supplied state/year_num/
+    month_num and re-resolved every requested tag/key against ONE
+    list_tags() call - correct only when every selected model shared
+    that one period, which a cross-period selection by definition
+    doesn't. This instead parses each key's own state/year/month (never
+    trusting them bare - a malformed key is rejected before any BigQuery
+    call), groups keys by the distinct (state, year_num, month_num)
+    triples they imply, and re-resolves each group with its own fresh
+    list_tags() call - same "never trust a client-supplied identifier,
+    always re-resolve server-side" rule as before, just no longer
+    assuming there's only ever one period to re-resolve against.
+
+    Returns (entries, None) in the SAME order as `keys` on success, or
+    (None, (response, status)) on any malformed/stale/forged key - ready
+    to `return err` directly from the caller."""
+    parsed = []
+    for key in keys:
+        parts = key.split("|")
+        if len(parts) != 4:
+            return None, (jsonify({"error": f"Malformed model key: {key}"}), 400)
+        tag, state, year_s, month_s = parts
+        try:
+            year_num, month_num = int(year_s), int(month_s)
+        except ValueError:
+            return None, (jsonify({"error": f"Malformed model key: {key}"}), 400)
+        parsed.append((key, state, year_num, month_num))
+
+    entries_by_period: dict[tuple, list] = {}
+    resolved: dict[str, object] = {}
+    for key, state, year_num, month_num in parsed:
+        period = (state, year_num, month_num)
+        if period not in entries_by_period:
+            try:
+                entries_by_period[period] = list_tags(DEFAULT_PROJECT, state, year_num, month_num)
+            except Exception as e:
+                return None, (jsonify({
+                    "error": f"Could not load models for {state} {year_num}-{month_num:02d}: {type(e).__name__}: {e}",
+                }), 500)
+        match = find_model(entries_by_period[period], key)
+        if match is None:
+            return None, (jsonify({"error": "One of the selected models is no longer in the archive - refresh and try again."}), 400)
+        resolved[key] = match
+    return [resolved[key] for key, *_ in parsed], None
+
+
 def _parse_year_month(args):
-    """Shared by /models/tags and /models/columns - returns (year_num,
-    month_num, None) on success or (None, None, (response, status)) on a
-    bad/missing query param."""
+    """Shared by /models/tags - returns (year_num, month_num, None) on
+    success or (None, None, (response, status)) on a bad/missing query
+    param."""
     state = (args.get("state") or "").strip()
     try:
         year_num = int(args.get("year_num", ""))
@@ -1565,25 +1617,22 @@ def models_tags():
 
 @app.route("/models/columns", methods=["GET"])
 def models_columns():
-    """Step 4 - numeric columns common to every one of 2-3 selected tags
-    (query params `state`, `year_num`, `month_num`, repeated `tag`).
-    Re-fetches list_tags() itself rather than trusting table names from
-    the client - same "never trust a client-supplied identifier, always
-    re-resolve server-side" rule /models/compare follows below."""
-    state = (request.args.get("state") or "").strip()
-    year_num, month_num, err = _parse_year_month(request.args)
+    """Step 4 - numeric columns common to every one of 2-3 selected
+    models (repeated query param `key`, each a ModelEntry.key - see
+    _resolve_models_by_keys). Used to take a single shared `state`/
+    `year_num`/`month_num` plus repeated `tag`, which assumed every
+    selected model came from the same archived period - broken the
+    moment step 2 (period) became multi-select, since a cross-period
+    selection has no single period left to re-resolve `tag` against.
+    `key` already carries its own state/year/month (see
+    model_library.ModelEntry.key), so that's now the only identifier
+    this takes."""
+    keys = request.args.getlist("key")
+    if len(keys) < 2:
+        return jsonify({"error": "Pick at least 2 models."}), 400
+    chosen, err = _resolve_models_by_keys(keys)
     if err:
         return err
-    tags = request.args.getlist("tag")
-    if len(tags) < 2:
-        return jsonify({"error": "Pick at least 2 models."}), 400
-    try:
-        entries = list_tags(DEFAULT_PROJECT, state, year_num, month_num)
-    except Exception as e:
-        return jsonify({"error": f"Could not load models: {type(e).__name__}: {e}"}), 500
-    chosen = [e for e in entries if e.tag in tags]
-    if len(chosen) != len(tags):
-        return jsonify({"error": "One of the selected models is no longer in the archive - refresh and try again."}), 400
     try:
         columns = list_common_columns(DEFAULT_PROJECT, chosen)
     except Exception as e:
@@ -1596,11 +1645,20 @@ def models_compare():
     """Starts comparing 2-3 models the user picked from the sidebar on
     one shared column, identified by their stable ModelEntry.key (never
     a raw table name from the client - see ModelEntry.key's docstring) -
-    re-resolved against a fresh list_tags() call here before building
-    any SQL, so a stale/forged key just fails the lookup rather than
-    reaching BigQuery. No pre-flight cost estimate/confirmation here -
+    re-resolved via _resolve_models_by_keys before building any SQL, so a
+    stale/forged key just fails the lookup rather than reaching
+    BigQuery. No pre-flight cost estimate/confirmation here -
     calc.model_registry_compare_models can't be cost-estimated before
     running (see model_library.py's module docstring).
+
+    Used to also require a single top-level `state`/`year_num`/
+    `month_num` alongside `keys`, re-resolving every key against ONE
+    list_tags() call for that period - correct only when every selected
+    model shared it, which breaks the moment step 2 (period) is
+    multi-select (comparing two different months of the same state).
+    `keys` alone is enough now - each key already carries its own
+    state/year/month, and _resolve_models_by_keys re-resolves each one
+    against whichever period it actually names.
 
     Runs in a background thread (see _run_compare_job) rather than
     blocking this request for however long up to 3 sequential CALLs
@@ -1609,13 +1667,9 @@ def models_compare():
     result, same pattern this app already uses for the sign checker
     (JOBS) and the Quality page's own aggregate query (QUALITY_JOBS)."""
     data = request.get_json(silent=True) or {}
-    state = (data.get("state") or "").strip()
-    year_num, month_num = data.get("year_num"), data.get("month_num")
     keys = data.get("keys") or []
     column = (data.get("column") or "").strip()
 
-    if not state or not isinstance(year_num, int) or not isinstance(month_num, int):
-        return jsonify({"error": "state, year_num, and month_num are required."}), 400
     if not (2 <= len(keys) <= MAX_COMPARE_MODELS):
         return jsonify({"error": f"Pick 2-{MAX_COMPARE_MODELS} models to compare."}), 400
     if len(set(keys)) != len(keys):
@@ -1623,13 +1677,9 @@ def models_compare():
     if not column:
         return jsonify({"error": "Pick a column to compare."}), 400
 
-    try:
-        entries = list_tags(DEFAULT_PROJECT, state, year_num, month_num)
-    except Exception as e:
-        return jsonify({"error": f"Could not load models: {type(e).__name__}: {e}"}), 500
-    chosen = [find_model(entries, key) for key in keys]
-    if any(e is None for e in chosen):
-        return jsonify({"error": "One of the selected models is no longer in the archive - refresh the list and try again."}), 400
+    chosen, err = _resolve_models_by_keys(keys)
+    if err:
+        return err
 
     try:
         common_columns = list_common_columns(DEFAULT_PROJECT, chosen)
