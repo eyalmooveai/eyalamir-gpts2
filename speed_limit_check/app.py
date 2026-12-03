@@ -149,6 +149,51 @@ HUB_MODELS = [
     },
 ]
 
+# The top nav's own tab set now varies by which model's pages you're on
+# ("the tabs will change with the model selected at the home page" -
+# explicit) - previously a fixed 5 links, all Speed-Limits-specific. Each
+# entry is (display name, path); "Compare" on both sets points at the
+# SAME /models/compare-map route, just with a different model_type query
+# param - one implementation (see models_compare_map_page()), two nav
+# entries. Adding a model here means adding its own entry (and, if it's
+# reached via its own path prefix rather than exact paths, a branch in
+# _current_nav_model_type() below) - never hand-edit layout.html's nav
+# markup directly, it just loops over whichever list this picks.
+NAV_TABS = {
+    "speed_limits": [
+        ("Quality", "/speed-limits"),
+        ("Explore", "/explore"),
+        ("Agent", "/agent"),
+        ("Compare", "/models/compare-map?model_type=speed_limits"),
+        ("Deploy", "/deploy"),
+        ("Run", "/speed-limits-evaluator"),
+    ],
+    "lanes": [
+        ("Visualize", "/lanes"),
+        ("Compare", "/models/compare-map?model_type=lanes"),
+    ],
+}
+
+
+def _current_nav_model_type() -> str:
+    """Which model's nav tab set the CURRENT request belongs to - the
+    hub's model cards are the only place a user explicitly "picks" a
+    model (by clicking into /speed-limits or /lanes), so this infers the
+    pick back from whichever path they're now on rather than needing any
+    stored selection/session state. /models/compare-map is shared by both
+    models (see NAV_TABS above), so there it reads the model_type query
+    param that got it there instead of the path. Defaults to
+    "speed_limits" for every path that isn't lanes-prefixed - the
+    original (and still only non-lanes) model, same as before this
+    existed."""
+    if request.path == "/models/compare-map":
+        model_type = (request.args.get("model_type") or "speed_limits").strip()
+        return model_type if model_type in NAV_TABS else "speed_limits"
+    if request.path.startswith("/lanes"):
+        return "lanes"
+    return "speed_limits"
+
+
 # Preselected table on the Speed-Limits Quality page, if it's still in
 # the live calc_out.speed_limits_US* list (falls back to the first table
 # in that list otherwise - see speed_limits_quality()). Bump this when a
@@ -312,7 +357,12 @@ def _inject_nav_context():
     IAP-backed in production) and a deterministic avatar (initials +
     color) for them. There's no real profile photo available here - IAP
     only forwards an email, never a picture - so a generated avatar is
-    the honest choice, not an approximation of a photo we don't have."""
+    the honest choice, not an approximation of a photo we don't have.
+
+    `nav_tabs` is the current model's own top-nav tab set (see NAV_TABS/
+    _current_nav_model_type() above) - layout.html just loops over it,
+    so a new model's tab set only needs adding here, never in the
+    template itself."""
     from datetime import datetime, timezone
     email = _requester_email()
     return {
@@ -321,6 +371,7 @@ def _inject_nav_context():
         "nav_user_initials": _user_initials(email),
         "nav_user_color": _user_avatar_color(email),
         "current_year": datetime.now(timezone.utc).year,
+        "nav_tabs": NAV_TABS[_current_nav_model_type()],
     }
 
 
@@ -1651,6 +1702,35 @@ def models_tags():
     return jsonify({"models": [m.to_json() for m in entries]})
 
 
+@app.route("/models/all", methods=["GET"])
+def models_all():
+    """Every archived model for one state, across EVERY period - not just
+    whatever a narrower prior step already selected. The sidebar's own
+    steps only ever fetch what step 2 (period) narrowed to (see
+    model_library.py's module docstring on why - the registry can get
+    big), but the full-page Compare map (/models/compare-map) has no
+    earlier "pick a period" step of its own: its model-A/model-B pickers
+    need the whole per-state menu up front. Composed from the same
+    list_periods/list_tags (or lanes equivalents) calls the sidebar
+    already uses, just over every period instead of a selected few -
+    no new discovery logic, just a different shape of caller."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
+    state = (request.args.get("state") or "").strip()
+    if not state:
+        return jsonify({"error": "state is required"}), 400
+    try:
+        periods = list_lanes_periods(DEFAULT_PROJECT, state) if model_type == "lanes" else list_periods(DEFAULT_PROJECT, state)
+        entries = []
+        for p in periods:
+            entries.extend(
+                list_lanes_tags(DEFAULT_PROJECT, state, p.year_num, p.month_num) if model_type == "lanes"
+                else list_tags(DEFAULT_PROJECT, state, p.year_num, p.month_num)
+            )
+    except Exception as e:
+        return jsonify({"error": f"Could not load models for {state}: {type(e).__name__}: {e}"}), 500
+    return jsonify({"models": [m.to_json() for m in entries]})
+
+
 @app.route("/models/columns", methods=["GET"])
 def models_columns():
     """Step 4 - numeric columns common to every one of 2-3 selected
@@ -1787,6 +1867,7 @@ def models_compare_map():
     max_functional_class = data.get("max_functional_class")
     min_abs_diff = data.get("min_abs_diff")
     limit = data.get("limit")
+    direction = data.get("direction")  # lanes-only - no speed-limits equivalent
 
     if not key_a or not key_b or not column:
         return jsonify({"error": "key_a, key_b, and column are required."}), 400
@@ -1796,6 +1877,8 @@ def models_compare_map():
         return jsonify({"error": "min_abs_diff must be a number."}), 400
     if limit is not None and not isinstance(limit, int):
         return jsonify({"error": "limit must be an integer, or omitted for uncapped."}), 400
+    if direction is not None and not isinstance(direction, int):
+        return jsonify({"error": "direction must be an integer."}), 400
 
     chosen, err = _resolve_models_by_keys([key_a, key_b], model_type)
     if err:
@@ -1806,7 +1889,7 @@ def models_compare_map():
         result = fetch_lanes_pair_disagreement_map(
             DEFAULT_PROJECT, entry_a, entry_b,
             max_functional_class=max_functional_class, min_abs_diff=min_abs_diff,
-            limit=limit, confirmed=confirmed,
+            direction=direction, limit=limit, confirmed=confirmed,
         )
     else:
         try:
@@ -1823,6 +1906,38 @@ def models_compare_map():
     if result["kind"] == "error":
         return jsonify({"error": result["bq_error"]}), 400
     return jsonify(result)
+
+
+@app.route("/models/compare-map", methods=["GET"])
+def models_compare_map_page():
+    """The full-page model-differences map - "I need this on a full tab...
+    coloring, on-map restriction tools, legend" (explicit, after the
+    compare modal's own cramped inline map). `model_type` ("speed_limits"
+    or "lanes") picks both this page's own nav tab set (see
+    _current_nav_model_type()) and which /models/* backend its JS calls
+    into - same dispatch every other /models/* route already uses.
+
+    `state`/`key_a`/`key_b`/`column` are all optional: when a compare
+    already ran in the Models sidebar, its modal's "Open full map" link
+    sends them along so this page can skip straight to the map; visited
+    directly from the nav (or with any of them missing/stale), this
+    page's own state -> model A -> model B -> column picker (backed by
+    /models/all, /models/columns) starts from scratch instead - nothing
+    here is re-resolved/trusted server-side the way an actual BigQuery
+    call's inputs are, since this route does no BigQuery itself; the
+    picker's own re-fetches and /models/compare/map's existing key
+    re-resolution are what keep that honest."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
+    if model_type not in NAV_TABS:
+        model_type = "speed_limits"
+    return render_template(
+        "compare_map.html",
+        model_type=model_type,
+        initial_state=(request.args.get("state") or "").strip(),
+        initial_key_a=(request.args.get("key_a") or "").strip(),
+        initial_key_b=(request.args.get("key_b") or "").strip(),
+        initial_column=(request.args.get("column") or "").strip(),
+    )
 
 
 @app.route("/lanes", methods=["GET"])

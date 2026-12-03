@@ -1,0 +1,392 @@
+{% extends "layout.html" %}
+{% block extra_head %}
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+{% endblock %}
+{% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / {{ 'Lanes' if model_type == 'lanes' else 'Speed Limits' }} / Compare</p>{% endblock %}
+{% block heading %}Compare{% endblock %}
+{% block subtitle %}Where two archived models disagree, on a map - filtered, colored, and with room to work{% endblock %}
+{% block content %}
+
+<div class="card">
+  <span class="eyebrow">Pick two models</span>
+  <h3 style="margin:0 0 4px;">State, then model A and model B</h3>
+  <p class="section-intro" id="cmp-picker-hint">Loading states&hellip;</p>
+  <div class="row-2">
+    <div>
+      <label for="cmp-state">State</label>
+      <select id="cmp-state"></select>
+    </div>
+    <div>
+      <label for="cmp-column">Column</label>
+      <select id="cmp-column" disabled><option value="">Pick model A and B first</option></select>
+    </div>
+  </div>
+  <div class="row-2">
+    <div>
+      <label for="cmp-model-a">Model A</label>
+      <select id="cmp-model-a" disabled><option value="">Pick a state first</option></select>
+    </div>
+    <div>
+      <label for="cmp-model-b">Model B</label>
+      <select id="cmp-model-b" disabled><option value="">Pick a state first</option></select>
+    </div>
+  </div>
+  <button type="button" id="cmp-load-btn" disabled onclick="cmpLoadMap(false)">Load map</button>
+  <p id="cmp-picker-error" class="badge err" style="display:none; margin-top:10px;"></p>
+</div>
+
+<div class="card" id="cmp-map-card" style="display:none;">
+  <span class="eyebrow">Differences</span>
+  <h3 style="margin:0 0 4px;" id="cmp-map-title">&nbsp;</h3>
+  <p id="cmp-map-status" style="color:var(--muted); font-size:0.85rem; margin:0 0 10px;"></p>
+  <div id="cmp-map-confirm" style="margin:0 0 10px;"></div>
+
+  <div style="position:relative;">
+    <div id="cmp-map" style="height:72vh; min-height:480px; border-radius:8px; border:1px solid var(--border);"></div>
+
+    {# Floating filter panel, overlaid on the map itself - "on-map
+       restriction tools" (explicit) - same filters the inline compare-
+       modal map already has, just given real room and a fixed, findable
+       spot instead of being squeezed above a 320px canvas. #}
+    <div id="cmp-filter-panel" style="position:absolute; top:12px; left:12px; z-index:1000; background:var(--card-bg, #fff); border:1px solid var(--border); border-radius:8px; padding:10px 12px; box-shadow:0 2px 8px rgba(0,0,0,0.15); max-width:240px; font-size:0.8rem;">
+      <div style="font-weight:600; margin-bottom:6px;">Filters</div>
+      <label style="display:block; margin-bottom:6px;">Max functional class
+        <input type="number" id="cmp-max-fc" style="width:100%;" placeholder="any">
+      </label>
+      <label style="display:block; margin-bottom:6px;">Min |diff|
+        <input type="number" id="cmp-min-diff" step="any" style="width:100%;" placeholder="any">
+      </label>
+      <div id="cmp-direction-row" style="display:none; margin-bottom:6px;">
+        <label style="display:block;">Direction
+          <select id="cmp-direction" style="width:100%;">
+            <option value="">Both</option>
+            <option value="0">0</option>
+            <option value="1">1</option>
+          </select>
+        </label>
+      </div>
+      <label style="display:block; margin-bottom:6px;">Limit
+        <input type="number" id="cmp-limit" value="1000" style="width:100%;">
+      </label>
+      <label style="display:block; margin-bottom:8px; font-weight:normal;">
+        <input type="checkbox" id="cmp-uncapped" onchange="document.getElementById('cmp-limit').disabled = this.checked"> uncapped
+      </label>
+      <button type="button" class="btn-secondary" style="width:100%;" onclick="cmpLoadMap(false)">Update</button>
+    </div>
+
+    {# Legend, bottom-left - fixed per model type (the compare report's
+       own histogram already buckets this exact way; "exact match"/"0" is
+       never shown here since the map only ever plots disagreements). #}
+    <div id="cmp-legend" style="position:absolute; bottom:12px; left:12px; z-index:1000; background:var(--card-bg, #fff); border:1px solid var(--border); border-radius:8px; padding:8px 12px; box-shadow:0 2px 8px rgba(0,0,0,0.15); font-size:0.76rem;"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const modelType = {{ model_type|tojson }};
+  const initialState = {{ initial_state|tojson }};
+  const initialKeyA = {{ initial_key_a|tojson }};
+  const initialKeyB = {{ initial_key_b|tojson }};
+  const initialColumn = {{ initial_column|tojson }};
+
+  // Same discrete buckets the compare report's own histogram already
+  // uses (model_library._DIFF_BUCKET_LABELS / lane_library._DIFF_BUCKET_LABELS)
+  // - "exact match"/"0" (agreement, not a difference) is defined here for
+  // completeness but never actually shown: /models/compare/map's own
+  // query only ever returns disagreements.
+  const BUCKET_COLORS = {
+    speed_limits: {
+      'exact match': '#9e9e9e', '0-1': '#fff176', '1-2': '#ffca28',
+      '2-5': '#fb8c00', '5-10': '#f4511e', '10+': '#b71c1c',
+    },
+    lanes: { '0': '#9e9e9e', '1': '#fdd835', '2': '#fb8c00', '3+': '#e53935' },
+  };
+  const LEGEND_BUCKETS = {
+    speed_limits: ['0-1', '1-2', '2-5', '5-10', '10+'],
+    lanes: ['1', '2', '3+'],
+  };
+  const colorFor = b => (BUCKET_COLORS[modelType] || {})[b] || '#9e9e9e';
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  document.getElementById('cmp-direction-row').style.display = modelType === 'lanes' ? 'block' : 'none';
+  document.getElementById('cmp-legend').innerHTML =
+    '<div style="font-weight:600; margin-bottom:4px;">Abs diff' + (modelType === 'lanes' ? ' (lanes)' : '') + '</div>' +
+    LEGEND_BUCKETS[modelType].map(b => `
+      <div style="display:flex; align-items:center; gap:6px; margin-top:2px;">
+        <span style="display:inline-block; width:10px; height:10px; border-radius:50%; background:${colorFor(b)};"></span>
+        <span>${escapeHtml(b)}</span>
+      </div>`).join('');
+
+  let allModels = []; // every model for the currently-selected state, from /models/all
+  let map = null, layer = null;
+
+  function ensureLeaflet() {
+    if (window.L) return Promise.resolve();
+    if (window.__cmpLeafletLoading) return window.__cmpLeafletLoading;
+    window.__cmpLeafletLoading = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css';
+      document.head.appendChild(link);
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js';
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('Could not load the map library.'));
+      document.head.appendChild(script);
+    });
+    return window.__cmpLeafletLoading;
+  }
+
+  function showPickerError(msg) {
+    const el = document.getElementById('cmp-picker-error');
+    el.style.display = msg ? 'inline-block' : 'none';
+    el.textContent = msg || '';
+  }
+
+  function updateLoadButton() {
+    const a = document.getElementById('cmp-model-a').value;
+    const b = document.getElementById('cmp-model-b').value;
+    const col = document.getElementById('cmp-column').value;
+    document.getElementById('cmp-load-btn').disabled = !(a && b && a !== b && col);
+  }
+
+  function populateModelSelects() {
+    const optsHtml = '<option value="">Pick one</option>' +
+      allModels.map(m => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`).join('');
+    ['cmp-model-a', 'cmp-model-b'].forEach(id => {
+      const el = document.getElementById(id);
+      const prev = el.value;
+      el.innerHTML = optsHtml;
+      el.disabled = allModels.length === 0;
+      if (allModels.some(m => m.key === prev)) el.value = prev;
+    });
+    document.getElementById('cmp-column').innerHTML = '<option value="">Pick model A and B first</option>';
+    document.getElementById('cmp-column').disabled = true;
+    updateLoadButton();
+  }
+
+  function loadModelsForState(state, onDone) {
+    document.getElementById('cmp-picker-hint').textContent = `Loading models for ${state}…`;
+    fetch(`/models/all?model_type=${modelType}&state=${encodeURIComponent(state)}`)
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          showPickerError(data.error || 'Could not load models.');
+          allModels = [];
+          populateModelSelects();
+          if (onDone) onDone();
+          return;
+        }
+        allModels = data.models || [];
+        document.getElementById('cmp-picker-hint').textContent = allModels.length
+          ? `${allModels.length} archived model${allModels.length === 1 ? '' : 's'} for ${state} - pick two to compare.`
+          : `No archived models for ${state} yet.`;
+        populateModelSelects();
+        if (onDone) onDone();
+      })
+      .catch(err => {
+        showPickerError('Could not load models: ' + err.message);
+        if (onDone) onDone();
+      });
+  }
+
+  function loadColumnsForPair(keyA, keyB, onDone) {
+    const params = new URLSearchParams({ model_type: modelType });
+    params.append('key', keyA);
+    params.append('key', keyB);
+    fetch(`/models/columns?${params.toString()}`)
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        const colEl = document.getElementById('cmp-column');
+        if (!ok || data.error) {
+          showPickerError(data.error || 'Could not load columns.');
+          colEl.innerHTML = '<option value="">No common column</option>';
+          colEl.disabled = true;
+          updateLoadButton();
+          if (onDone) onDone();
+          return;
+        }
+        const columns = data.columns || [];
+        colEl.innerHTML = columns.length
+          ? columns.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')
+          : '<option value="">No common numeric column</option>';
+        colEl.disabled = columns.length === 0;
+        updateLoadButton();
+        if (onDone) onDone();
+      })
+      .catch(err => { showPickerError('Could not load columns: ' + err.message); if (onDone) onDone(); });
+  }
+
+  document.getElementById('cmp-state').addEventListener('change', (e) => {
+    showPickerError('');
+    if (e.target.value) loadModelsForState(e.target.value);
+  });
+  document.getElementById('cmp-model-a').addEventListener('change', onModelPickChanged);
+  document.getElementById('cmp-model-b').addEventListener('change', onModelPickChanged);
+
+  function onModelPickChanged() {
+    showPickerError('');
+    const a = document.getElementById('cmp-model-a').value;
+    const b = document.getElementById('cmp-model-b').value;
+    if (a && b && a !== b) {
+      loadColumnsForPair(a, b);
+    } else {
+      const colEl = document.getElementById('cmp-column');
+      colEl.innerHTML = '<option value="">Pick model A and B first</option>';
+      colEl.disabled = true;
+      updateLoadButton();
+    }
+  }
+
+  function gbCostText(gb, cost_usd) {
+    const gbText = gb < 0.01 ? '<0.01 GB' : `~${gb.toFixed(gb < 1 ? 3 : 1)} GB`;
+    const costText = cost_usd < 0.01 ? '<$0.0001' : `~$${cost_usd.toFixed(4)}`;
+    return { gbText, costText };
+  }
+
+  window.cmpLoadMap = function (confirmed) {
+    const keyA = document.getElementById('cmp-model-a').value;
+    const keyB = document.getElementById('cmp-model-b').value;
+    const column = document.getElementById('cmp-column').value;
+    if (!keyA || !keyB || !column) return;
+
+    const maxFcRaw = document.getElementById('cmp-max-fc').value.trim();
+    const minDiffRaw = document.getElementById('cmp-min-diff').value.trim();
+    const limitRaw = document.getElementById('cmp-limit').value.trim();
+    const uncapped = document.getElementById('cmp-uncapped').checked;
+    const directionRaw = modelType === 'lanes' ? document.getElementById('cmp-direction').value : '';
+
+    const maxFc = maxFcRaw === '' ? null : Number(maxFcRaw);
+    const minDiff = minDiffRaw === '' ? null : Number(minDiffRaw);
+    const limit = uncapped ? null : (limitRaw === '' ? 1000 : parseInt(limitRaw, 10));
+
+    const mapCard = document.getElementById('cmp-map-card');
+    const statusEl = document.getElementById('cmp-map-status');
+    const confirmEl = document.getElementById('cmp-map-confirm');
+    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
+    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
+    mapCard.style.display = 'block';
+    document.getElementById('cmp-map-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    statusEl.textContent = confirmed ? 'Running…' : 'Estimating cost…';
+    confirmEl.innerHTML = '';
+
+    const body = { key_a: keyA, key_b: keyB, column, model_type: modelType, confirmed };
+    if (maxFc !== null) body.max_functional_class = maxFc;
+    if (minDiff !== null) body.min_abs_diff = minDiff;
+    if (limit !== null) body.limit = limit;
+    if (directionRaw !== '') body.direction = parseInt(directionRaw, 10);
+
+    fetch('/models/compare/map', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          statusEl.textContent = '';
+          confirmEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          return;
+        }
+        if (data.kind === 'cost_estimate') {
+          const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+          statusEl.textContent = '';
+          confirmEl.innerHTML = `
+            <span class="badge warn" style="display:inline-block;">Estimated ${gbText} / ${costText} - confirm to run</span>
+            <button type="button" class="btn-secondary" style="margin-left:6px;">Yes, run it</button>`;
+          confirmEl.querySelector('button').onclick = () => cmpLoadMap(true);
+          return;
+        }
+        renderResults(data);
+      })
+      .catch(err => {
+        statusEl.textContent = '';
+        confirmEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+      });
+  };
+
+  function renderResults(data) {
+    const points = data.points || [];
+    const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+    const truncNote = data.truncated ? ` · showing the top ${data.row_limit.toLocaleString()} by size - more match these filters` : '';
+    document.getElementById('cmp-map-status').textContent =
+      `${points.length.toLocaleString()} point${points.length === 1 ? '' : 's'} · ${gbText} / ${costText}${truncNote}`;
+
+    const withLoc = points.filter(p => p.lat != null && p.lon != null);
+    if (!withLoc.length) return;
+
+    ensureLeaflet().then(() => {
+      if (!map) {
+        map = L.map('cmp-map');
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
+        }).addTo(map);
+        layer = L.layerGroup().addTo(map);
+      }
+      layer.clearLayers();
+
+      const diffs = withLoc.map(p => p.abs_diff);
+      const minD = Math.min(...diffs), maxD = Math.max(...diffs);
+      const radiusFor = d => (minD === maxD) ? 8 : 6 + 10 * ((d - minD) / (maxD - minD));
+
+      withLoc.forEach(p => {
+        const color = colorFor(p.diff_bucket);
+        const marker = L.circleMarker([p.lat, p.lon], {
+          radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8,
+        });
+        const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
+        const dirNote = p.direction != null ? ` · dir ${p.direction}` : '';
+        marker.bindPopup(`
+          <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
+          FC ${p.functional_class ?? 'n/a'} · A: ${p.value_a} · B: ${p.value_b} · |diff|: ${p.abs_diff}<br>
+          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`);
+        marker.addTo(layer);
+      });
+      setTimeout(() => map.invalidateSize(), 0);
+      map.fitBounds(L.latLngBounds(withLoc.map(p => [p.lat, p.lon])), { padding: [24, 24] });
+    }).catch(err => {
+      document.getElementById('cmp-map-status').textContent += ' (map library failed to load: ' + err.message + ')';
+    });
+  }
+
+  // --- init ----------------------------------------------------------------
+
+  fetch(`/models/states?model_type=${modelType}`)
+    .then(r => r.json())
+    .then(data => {
+      const states = data.states || [];
+      const stateEl = document.getElementById('cmp-state');
+      stateEl.innerHTML = '<option value="">Pick a state</option>' +
+        states.map(s => `<option value="${escapeHtml(s.state)}">${escapeHtml(s.state)} (${s.run_count})</option>`).join('');
+      document.getElementById('cmp-picker-hint').textContent = states.length
+        ? 'Pick a state to see its archived models.'
+        : 'No states archived yet for this model.';
+
+      if (initialState && states.some(s => s.state === initialState)) {
+        stateEl.value = initialState;
+        loadModelsForState(initialState, () => {
+          if (initialKeyA && initialKeyB && allModels.some(m => m.key === initialKeyA) && allModels.some(m => m.key === initialKeyB)) {
+            document.getElementById('cmp-model-a').value = initialKeyA;
+            document.getElementById('cmp-model-b').value = initialKeyB;
+            loadColumnsForPair(initialKeyA, initialKeyB, () => {
+              if (initialColumn) {
+                const colEl = document.getElementById('cmp-column');
+                if ([...colEl.options].some(o => o.value === initialColumn)) {
+                  colEl.value = initialColumn;
+                  updateLoadButton();
+                  cmpLoadMap(false);
+                }
+              }
+            });
+          }
+        });
+      }
+    })
+    .catch(() => {
+      document.getElementById('cmp-picker-hint').textContent = 'Could not load states.';
+    });
+})();
+</script>
+{% endblock %}

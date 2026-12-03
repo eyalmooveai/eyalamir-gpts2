@@ -881,9 +881,23 @@
     // side filter over the already-capped 200-row sample. Only offered
     // when this pair carries its own key_a/key_b (always true for a pair
     // from a live compare run - see PairResult.key_a/key_b's own comment).
+    // "Open full map" - this inline map is deliberately small (it's one
+    // panel inside a modal, among several pairs) - "I need this on a full
+    // tab... coloring, on-map restriction tools, legend" (explicit, real
+    // feedback on exactly this inline map) is the new standalone
+    // /models/compare-map page (its own nav tab per model type), not a
+    // bigger version of this one. Carries this pair's state/keys/column
+    // along so that page skips its own picker and goes straight to the
+    // map; opens in a new tab so the compare report here stays open too.
+    const openFullMapHref = `/models/compare-map?${new URLSearchParams({
+      model_type: compareModelType, state: chosen.state || '', key_a: p.key_a, key_b: p.key_b, column,
+    }).toString()}`;
     const mapControls = (p.key_a && p.key_b) ? `
       <div style="margin:10px 0 0; padding:8px; border:1px solid var(--border, #ddd); border-radius:6px;">
-        <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 6px;">Plot matching disagreements on a map - a fresh query, filtered server-side (not just the sample above):</p>
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin:0 0 6px;">
+          <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0;">Plot matching disagreements on a map - a fresh query, filtered server-side (not just the sample above):</p>
+          <a href="${openFullMapHref}" target="_blank" rel="noopener" class="btn-secondary" style="text-decoration:none; white-space:nowrap; font-size:0.72rem; padding:4px 8px;">Open full map &rarr;</a>
+        </div>
         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:0.78rem;">
           <label>Max functional class <input type="number" id="mlib-map-fc-${idx}" style="width:52px;" placeholder="any"></label>
           <label>Min |diff| <input type="number" id="mlib-map-diff-${idx}" style="width:64px;" step="any" placeholder="any"></label>

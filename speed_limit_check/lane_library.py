@@ -373,14 +373,16 @@ def compare_lanes_pairs(
 def fetch_lanes_pair_disagreement_map(
     project: str, entry_a: ModelEntry, entry_b: ModelEntry,
     max_functional_class: Optional[float] = None, min_abs_diff: Optional[float] = None,
-    limit: Optional[int] = None, confirmed: bool = False,
+    direction: Optional[int] = None, limit: Optional[int] = None, confirmed: bool = False,
 ) -> dict:
     """Lanes' own version of model_library.fetch_pair_disagreement_map -
     "plot the differences on a map, filtered by fc/magnitude" for a
     lanes pair, same output shape so the sidebar's existing per-pair map
     UI (renderPairMapResults) needs no change to render it. Joins in
     maps.road_segments_<state> for functional_class/geometry, since
-    lanes_features_<ST> itself has neither."""
+    lanes_features_<ST> itself has neither. `direction` has no speed-
+    limits equivalent (that model has no per-direction dimension) - only
+    the full-page Compare map's lanes mode exposes it."""
     if not entry_a.archived_details_table or not entry_b.archived_details_table:
         return {"kind": "error", "bq_error": "Missing archived table for one of the selected lanes models."}
     if entry_a.state != entry_b.state:
@@ -398,6 +400,9 @@ def fetch_lanes_pair_disagreement_map(
     if min_abs_diff is not None:
         where.append("ABS(a.number_of_lanes - b.number_of_lanes) >= @p_min_diff")
         params.append(bigquery.ScalarQueryParameter("p_min_diff", "FLOAT64", min_abs_diff))
+    if direction is not None:
+        where.append("a.direction = @p_direction")
+        params.append(bigquery.ScalarQueryParameter("p_direction", "INT64", direction))
 
     sql = f"""
         SELECT
@@ -423,10 +428,15 @@ def fetch_lanes_pair_disagreement_map(
     rows = rows_or_err
     truncated = len(rows) > row_limit
     rows = rows[:row_limit]
+    # diff_bucket reuses the exact same buckets the compare report's own
+    # histogram uses (_diff_bucket/_DIFF_BUCKET_LABELS) - lets the
+    # full-page map (app.py's /models/compare-map) color markers by the
+    # same discrete buckets, one source of truth for what a bucket means.
     points = [{
         "segment_id": r.segment_id, "direction": r.direction, "street_name": r.street_name,
         "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
         "value_a": r.value_a, "value_b": r.value_b, "abs_diff": r.abs_diff,
+        "diff_bucket": _diff_bucket(r.abs_diff),
     } for r in rows]
     return {"kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd, "truncated": truncated, "row_limit": row_limit}
 

@@ -1923,6 +1923,64 @@
     forget the new module" mistake this file already warns about more
     than once above (`templates/lanes.html` is covered by the existing
     `COPY templates/ templates/` line, no change needed there).
+  - **Follow-up, real feedback on the compare modal's own inline map:
+    "I need this on a full tab... the visualization is almost useless,
+    I need coloring, on-map restriction tools, legend, etc."** Two
+    changes, not one - a new standalone page, AND the top nav itself
+    becoming model-aware ("the tabs will change with the model selected
+    at the home page" - explicit):
+    - **The top nav is no longer a fixed 5 links** - `app.py`'s
+      `NAV_TABS` (keyed by model type) + `_current_nav_model_type()`
+      (infers which model's tabs to show from the current request's path,
+      defaulting to `speed_limits` for anything not `/lanes`-prefixed;
+      reads the `model_type` query param instead when the path IS the
+      shared `/models/compare-map` page) replace the old hardcoded
+      `layout.html` nav markup - that template now just loops over
+      `nav_tabs` (injected by `_inject_nav_context()`), so a future
+      model's tab set is a `NAV_TABS` entry, never a template edit.
+      Speed Limits keeps its original 5 (Quality/Explore/Agent/Deploy/
+      Run) plus a new 6th, Compare; Lanes gets two, Visualize + Compare.
+      Both models' "Compare" tabs point at the SAME route with a
+      different `model_type` query param - one implementation.
+    - **`/models/compare-map`** (`compare_map.html`) is the new full
+      page - a state -> model A -> model B -> column picker (backed by
+      a new `/models/all`, which flattens list_periods+list_tags - or
+      their lanes equivalents - across EVERY period for a state, unlike
+      the sidebar's own steps which only ever fetch what a narrower
+      prior step selected) feeding the SAME `/models/compare/map`
+      endpoint the sidebar's inline map already used - no new map-data
+      backend needed, just a bigger, better-equipped front end for it.
+      `key_a`/`key_b`/`column`/`state` are optional query params: the
+      sidebar's compare modal now has an "Open full map" link (opens in
+      a new tab, next to "Plot on map") that prefills them so a pair
+      already compared there goes straight to its map here; visited
+      directly from the nav, the page's own picker starts from scratch -
+      nothing is trusted though, since this route runs no BigQuery
+      itself and the picker's own fetches / `/models/compare/map`'s
+      existing key re-resolution are what actually touch it.
+    - **Coloring + legend**: `fetch_pair_disagreement_map()`/
+      `fetch_lanes_pair_disagreement_map()` both now add a `diff_bucket`
+      field to every point, reusing each module's own existing
+      `_diff_bucket()`/`_DIFF_BUCKET_LABELS` (the same buckets their
+      compare report's own histogram already shows) - one source of
+      truth for what a bucket means, not a second copy of the thresholds
+      on the frontend. `compare_map.html` has a fixed color per bucket
+      (a yellow-to-red severity ramp) and a legend built from the same
+      label lists, excluding the zero/"exact match" bucket - the map's
+      own query already guarantees it never appears (disagreements
+      only), so that bucket's color/label exist in the frontend's own
+      tables only for completeness, never actually rendered.
+    - **On-map filter panel**: the fc/min-diff/limit/uncapped (+
+      direction, lanes only - a new filter `fetch_lanes_pair_disagreement_map`/
+      `/models/compare/map` now accept, with no speed-limits equivalent
+      since that model has no per-direction dimension) controls are a
+      floating card overlaid on the map itself (standard map-tool
+      placement), not squeezed above a 320px canvas the way the modal's
+      own inline version still is - clicking "Update" re-runs the same
+      cost-estimate-then-maybe-run `/models/compare/map` call.
+    - `Dockerfile` needs no change for this follow-up -
+      `templates/compare_map.html` is covered by the existing
+      `COPY templates/ templates/` line.
 
 - `~/Claude/MooveAI/` already exists on the machine this is worked on and
   is where all local checkouts/deployments of this repo live - the repo

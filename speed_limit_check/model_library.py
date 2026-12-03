@@ -920,10 +920,16 @@ def fetch_pair_disagreement_map(
 
     truncated = len(rows) > row_limit
     rows = rows[:row_limit]
+    # diff_bucket reuses the exact same buckets the compare report's own
+    # histogram uses (_diff_bucket/_DIFF_BUCKET_LABELS) - lets the full-
+    # page map (see app.py's /models/compare-map) color markers by the
+    # same discrete buckets shown in that histogram, one source of truth
+    # for what a bucket means rather than a second copy of the thresholds.
     points = [{
         "segment_id": r.segment_id, "street_name": r.street_name,
         "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
         "value_a": r.value_a, "value_b": r.value_b, "abs_diff": round(r.abs_diff, 3),
+        "diff_bucket": _diff_bucket(r.abs_diff),
     } for r in rows]
     return {
         "kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd,
