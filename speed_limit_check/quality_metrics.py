@@ -433,6 +433,63 @@ def fetch_sample_mismatches(f: QualityFilters, metric_key: str, limit: int, log=
     return [dict(row.items()) for row in client.query(query, job_config=job_config).result()]
 
 
+def build_network_sample_query(
+    f: QualityFilters, value_field: str, limit: int,
+) -> tuple[str, list[bigquery.ScalarQueryParameter]]:
+    """Row-level query for Explore's "Network" view - "we just see the
+    data... width assigned to different fcs, colors assigned to
+    different speed limits" (explicit) - a capped sample of real
+    segments styled by their OWN raw attributes (functional_class for
+    line width, `value_field` for line color), with no metric/magnitude
+    condition at all. The opposite intent of build_sample_mismatches_query
+    ("where are the worst mismatches") - this one isn't comparing
+    anything, so there's no "worst" to sort by; ORDER BY functional_class
+    ASC instead, so a capped sample favors major roads first (the ones
+    worth seeing at this scale) rather than an arbitrary cut of whatever
+    row order the table happens to have. Returns real line geometry
+    (ST_ASGEOJSON(geom), the same column/conversion
+    precision_sample.py's own segment_geojson already uses) rather than
+    just a centroid point, since a styled road NETWORK is the whole
+    point here, not a point sample.
+
+    `value_field` is validated the exact same way `infer_field` already
+    is elsewhere in this module (a regex-checked identifier, not an
+    arbitrary string) - it still gets string-interpolated into the SQL
+    (BigQuery can't parameterize a column name), so that validation is
+    the only thing standing between this and injection; never skip it."""
+    _validate_identifier(f.project, PROJECT_RE, "project")
+    _validate_identifier(f.dataset, DATASET_RE, "dataset")
+    _validate_identifier(f.table, TABLE_RE, "table")
+    _validate_identifier(value_field, TABLE_RE, "value_field")
+
+    where_parts = [f"{value_field} IS NOT NULL"]
+    params: list[bigquery.ScalarQueryParameter] = []
+    common_where_parts, common_params = _common_filter_where_parts(f)
+    where_parts.extend(common_where_parts)
+    params.extend(common_params)
+
+    query = f"""
+        SELECT
+          here_segment_id, street_name, functional_class, state,
+          {value_field} AS value,
+          ST_ASGEOJSON(geom) AS geom_geojson
+        FROM `{f.project}.{f.dataset}.{f.table}`
+        WHERE {' AND '.join(where_parts)}
+        ORDER BY functional_class ASC
+        LIMIT {int(limit)}
+    """
+    return query, params
+
+
+def fetch_network_sample(f: QualityFilters, value_field: str, limit: int, log=lambda msg: None) -> list[dict]:
+    """Runs build_network_sample_query - same "cheap enough not to cache"
+    reasoning as fetch_sample_mismatches."""
+    client = bigquery.Client(project=f.project)
+    query, params = build_network_sample_query(f, value_field, limit)
+    job_config = bigquery.QueryJobConfig(query_parameters=params)
+    return [dict(row.items()) for row in client.query(query, job_config=job_config).result()]
+
+
 def build_custom_metric_query(f: QualityFilters, custom_sql: str) -> tuple[str, list[bigquery.ScalarQueryParameter]]:
     """Aggregate (COUNT/SUM, like build_quality_query) for the "Custom
     test" box's result card: how many segments match `custom_sql` under

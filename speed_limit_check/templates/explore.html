@@ -12,17 +12,30 @@
   <span class="eyebrow">Live sample</span>
   <h3 style="margin:0 0 4px;">See it on the map</h3>
   <p id="explore-map-message" style="color:var(--muted); font-size:0.82rem; margin:0 0 10px;">Loading a live sample&hellip;</p>
-  <div id="explore-map" style="height:460px; border-radius:8px; border:1px solid var(--border); display:none;"></div>
+  <div style="position:relative;">
+    <div id="explore-map" style="height:460px; border-radius:8px; border:1px solid var(--border); display:none;"></div>
+    <div id="explore-legend" style="display:none; position:absolute; bottom:12px; left:12px; z-index:1000; background:var(--card-bg, #fff); border:1px solid var(--border); border-radius:8px; padding:8px 12px; box-shadow:0 2px 8px rgba(0,0,0,0.15); font-size:0.76rem;"></div>
+  </div>
 </div>
 
 <div class="card">
   <span class="eyebrow">Pick what to explore</span>
   <h3 style="margin:0 0 4px;">Change the map above</h3>
   <p class="section-intro">
-    Same map, any metric/table/state combination - worst offenders first.
     <a href="/speed-limits">Full filters (functional class, zip/county, breakdowns) on the Quality page &rarr;</a>
   </p>
+  <div style="margin:0 0 14px; font-size:0.85rem;">
+    <label style="margin-right:18px; font-weight:normal;">
+      <input type="radio" name="mode-radio" value="mismatches" id="mode-mismatches" onchange="exploreModeChanged()" {% if selected_mode == 'mismatches' %}checked{% endif %}>
+      Mismatches - vs. OSM/HERE/observed, worst offenders first
+    </label>
+    <label style="font-weight:normal;">
+      <input type="radio" name="mode-radio" value="network" id="mode-network" onchange="exploreModeChanged()" {% if selected_mode == 'network' %}checked{% endif %}>
+      Network - just the data itself, no comparison
+    </label>
+  </div>
   <form id="explore-filters-form" method="get" action="/explore">
+    <input type="hidden" id="mode" name="mode" value="{{ selected_mode }}">
     <div class="row-2">
       <div>
         <label for="table">Table</label>
@@ -31,7 +44,7 @@
           {% if sample_map_table not in table_options %}<option value="{{ sample_map_table }}" selected>{{ sample_map_table }}</option>{% endif %}
         </select>
       </div>
-      <div>
+      <div id="field-metric">
         <label for="metric">Metric</label>
         <select id="metric" name="metric">
           {% for m in quality_metric_choices %}<option value="{{ m.key }}" data-description="{{ m.description }}" {% if m.key == selected_metric %}selected{% endif %}>{{ m.name }}</option>{% endfor %}
@@ -47,7 +60,7 @@
           {% for s in us_state_codes %}<option value="{{ s }}">{% endfor %}
         </datalist>
       </div>
-      <div>
+      <div id="field-param1">
         <label for="param1">Mismatch threshold (mph)</label>
         <input type="number" id="param1" name="param1" value="{{ selected_param1 }}" step="1" min="0">
       </div>
@@ -75,11 +88,23 @@
 (function () {
   const msgEl = document.getElementById('explore-map-message');
   const mapEl = document.getElementById('explore-map');
+  const legendEl = document.getElementById('explore-legend');
   const sampleMapError = {{ sample_map_error|tojson }};
+  const selectedMode = {{ selected_mode|tojson }};
 
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
+
+  // Mode is a real GET param (see app.py's explore_page()) so reloading/
+  // bookmarking a mode sticks - picking a radio just updates the hidden
+  // field and submits, a full page reload like every other filter here.
+  window.exploreModeChanged = function () {
+    document.getElementById('mode').value = document.querySelector('input[name="mode-radio"]:checked').value;
+    document.getElementById('explore-filters-form').submit();
+  };
+  document.getElementById('field-metric').style.display = selectedMode === 'network' ? 'none' : '';
+  document.getElementById('field-param1').style.display = selectedMode === 'network' ? 'none' : '';
 
   const metricDescEl = document.getElementById('metric-description');
   const metricSelectEl = document.getElementById('metric');
@@ -94,65 +119,162 @@
     return;
   }
 
-  const metricSelect = document.getElementById('metric');
-  const metricName = metricSelect.options[metricSelect.selectedIndex].textContent;
   const statesLabel = {{ selected_states|tojson }} ? {{ selected_states|tojson }} : 'nationwide';
 
-  const params = new URLSearchParams({
-    table: {{ sample_map_table|tojson }},
-    infer_field: {{ sample_map_infer_field|tojson }},
-    metric: {{ selected_metric|tojson }},
-    param1: {{ selected_param1|tojson }},
-    states: {{ selected_states|tojson }},
-  });
+  function ensureMap() {
+    mapEl.style.display = 'block';
+    if (typeof L === 'undefined') return null;
+    const map = L.map('explore-map', { scrollWheelZoom: false });
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+    return { map, layer: L.layerGroup().addTo(map) };
+  }
 
-  fetch('/speed-limits/sample-mismatches?' + params.toString())
-    .then(r => r.json().then(data => ({ ok: r.ok, data })))
-    .then(({ ok, data }) => {
-      if (!ok || data.error) {
-        msgEl.textContent = 'Could not load a live sample: ' + (data.error || 'unknown error');
-        return;
-      }
-      const points = data.points || [];
-      msgEl.textContent = points.length
-        ? `Showing ${data.shown} of the worst "${metricName}" mismatches (${statesLabel})${data.shown >= data.cap ? ` (capped at ${data.cap})` : ''}, largest first.`
-        : `No segments currently fail the "${metricName}" condition under these settings.`;
-      if (!points.length) return;
+  // --- Mismatches mode (original behavior) --------------------------------
 
-      mapEl.style.display = 'block';
-      if (typeof L === 'undefined') {
-        msgEl.textContent += ' (Map library failed to load.)';
-        return;
-      }
-      const map = L.map('explore-map', { scrollWheelZoom: false });
-      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-      const layer = L.layerGroup().addTo(map);
-      const errColor = getComputedStyle(document.documentElement).getPropertyValue('--err').trim() || '#c62828';
-      const magnitudes = points.map(p => p.magnitude).filter(m => typeof m === 'number');
-      const minMag = magnitudes.length ? Math.min(...magnitudes) : 0;
-      const maxMag = magnitudes.length ? Math.max(...magnitudes) : 1;
-      const coords = [];
-      points.forEach(p => {
-        const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
-        if (Number.isNaN(lat) || Number.isNaN(lon)) return;
-        coords.push([lat, lon]);
-        const frac = maxMag > minMag ? (p.magnitude - minMag) / (maxMag - minMag) : 0.5;
-        const radius = 5 + frac * 10;
-        const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
-        const bits = [`<strong>${escapeHtml(p.segment_id)}</strong>`];
-        if (p.street_name) bits.push(escapeHtml(p.street_name));
-        bits.push(`${escapeHtml(metricName)}: off by ${Number(p.magnitude).toFixed(1)} mph`);
-        if (p.state) bits.push(escapeHtml(p.state));
-        bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
-        marker.bindPopup(bits.join('<br>'));
-        marker.addTo(layer);
-      });
-      setTimeout(() => map.invalidateSize(), 0);
-      if (coords.length) map.fitBounds(coords, { padding: [24, 24], maxZoom: 12 });
-    })
-    .catch(err => {
-      msgEl.textContent = 'Could not load a live sample: ' + err.message;
+  function loadMismatches() {
+    const metricSelect = document.getElementById('metric');
+    const metricName = metricSelect.options[metricSelect.selectedIndex].textContent;
+    const params = new URLSearchParams({
+      table: {{ sample_map_table|tojson }},
+      infer_field: {{ sample_map_infer_field|tojson }},
+      metric: {{ selected_metric|tojson }},
+      param1: {{ selected_param1|tojson }},
+      states: {{ selected_states|tojson }},
     });
+
+    fetch('/speed-limits/sample-mismatches?' + params.toString())
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          msgEl.textContent = 'Could not load a live sample: ' + (data.error || 'unknown error');
+          return;
+        }
+        const points = data.points || [];
+        msgEl.textContent = points.length
+          ? `Showing ${data.shown} of the worst "${metricName}" mismatches (${statesLabel})${data.shown >= data.cap ? ` (capped at ${data.cap})` : ''}, largest first.`
+          : `No segments currently fail the "${metricName}" condition under these settings.`;
+        if (!points.length) return;
+
+        const m = ensureMap();
+        if (!m) { msgEl.textContent += ' (Map library failed to load.)'; return; }
+        const errColor = getComputedStyle(document.documentElement).getPropertyValue('--err').trim() || '#c62828';
+        const magnitudes = points.map(p => p.magnitude).filter(x => typeof x === 'number');
+        const minMag = magnitudes.length ? Math.min(...magnitudes) : 0;
+        const maxMag = magnitudes.length ? Math.max(...magnitudes) : 1;
+        const coords = [];
+        points.forEach(p => {
+          const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
+          if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+          coords.push([lat, lon]);
+          const frac = maxMag > minMag ? (p.magnitude - minMag) / (maxMag - minMag) : 0.5;
+          const radius = 5 + frac * 10;
+          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
+          const bits = [`<strong>${escapeHtml(p.segment_id)}</strong>`];
+          if (p.street_name) bits.push(escapeHtml(p.street_name));
+          bits.push(`${escapeHtml(metricName)}: off by ${Number(p.magnitude).toFixed(1)} mph`);
+          if (p.state) bits.push(escapeHtml(p.state));
+          bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
+          marker.bindPopup(bits.join('<br>'));
+          marker.addTo(m.layer);
+        });
+        setTimeout(() => m.map.invalidateSize(), 0);
+        if (coords.length) m.map.fitBounds(coords, { padding: [24, 24], maxZoom: 12 });
+      })
+      .catch(err => { msgEl.textContent = 'Could not load a live sample: ' + err.message; });
+  }
+
+  // --- Network mode ("just see the data" - width by functional class,
+  // color by speed) ---------------------------------------------------
+
+  // HERE functional_class: 1 (major/arterial) .. 5 (minor) - thicker lines
+  // for the roads that matter most at this scale.
+  const FC_WIDTH = { 1: 7, 2: 5, 3: 4, 4: 3, 5: 2 };
+  function widthForFc(fc) { return FC_WIDTH[fc] || 2; }
+
+  const SPEED_BUCKETS = ['<25', '25-34', '35-44', '45-54', '55-64', '65+'];
+  const SPEED_COLORS = {
+    '<25': '#2c7bb6', '25-34': '#00a6ca', '35-44': '#00ccbc',
+    '45-54': '#90eb9d', '55-64': '#f9d057', '65+': '#d7191c',
+  };
+  function speedBucket(mph) {
+    if (mph == null) return null;
+    if (mph < 25) return '<25';
+    if (mph < 35) return '25-34';
+    if (mph < 45) return '35-44';
+    if (mph < 55) return '45-54';
+    if (mph < 65) return '55-64';
+    return '65+';
+  }
+
+  // GeoJSON LineString -> Leaflet [[lat,lon],...] - same ST_ASGEOJSON(geom)
+  // + .coordinates convention quality.html's own lineCoords() already uses
+  // for segment geometry, just renamed locally since this page has its own
+  // separate script scope.
+  function lineLatLngs(geojsonStr) {
+    try {
+      const g = typeof geojsonStr === 'string' ? JSON.parse(geojsonStr) : geojsonStr;
+      const coords = (g && g.coordinates) ? g.coordinates : [];
+      return coords.map(c => [c[1], c[0]]);
+    } catch (e) { return []; }
+  }
+
+  function renderLegend(valueFieldLabel) {
+    legendEl.style.display = 'block';
+    legendEl.innerHTML = `
+      <div style="font-weight:600; margin-bottom:4px;">Speed (${escapeHtml(valueFieldLabel)}, mph)</div>
+      ${SPEED_BUCKETS.map(b => `
+        <div style="display:flex; align-items:center; gap:6px; margin-top:2px;">
+          <span style="display:inline-block; width:16px; height:3px; background:${SPEED_COLORS[b]};"></span>
+          <span>${escapeHtml(b)}</span>
+        </div>`).join('')}
+      <div style="margin-top:6px; color:var(--muted);">Line width: functional class (thicker = major road)</div>`;
+  }
+
+  function loadNetwork() {
+    legendEl.style.display = 'none';
+    const params = new URLSearchParams({
+      table: {{ sample_map_table|tojson }},
+      infer_field: {{ sample_map_infer_field|tojson }},
+      states: {{ selected_states|tojson }},
+    });
+
+    fetch('/speed-limits/network-sample?' + params.toString())
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          msgEl.textContent = 'Could not load a live sample: ' + (data.error || 'unknown error');
+          return;
+        }
+        const segments = data.segments || [];
+        msgEl.textContent = segments.length
+          ? `Showing ${data.shown} segments (${statesLabel}), major roads first${data.shown >= data.cap ? ` (capped at ${data.cap})` : ''}.`
+          : 'No segments found under these settings.';
+        if (!segments.length) return;
+
+        const m = ensureMap();
+        if (!m) { msgEl.textContent += ' (Map library failed to load.)'; return; }
+        const coords = [];
+        segments.forEach(s => {
+          const latlngs = lineLatLngs(s.geom_geojson);
+          if (latlngs.length < 2) return;
+          const bucket = speedBucket(s.value);
+          const color = bucket ? SPEED_COLORS[bucket] : '#888';
+          const line = L.polyline(latlngs, { color, weight: widthForFc(s.functional_class), opacity: 0.85 });
+          const bits = [`<strong>${escapeHtml(s.street_name || s.segment_id)}</strong>`];
+          bits.push(`FC ${s.functional_class ?? 'n/a'}`);
+          if (s.value != null) bits.push(`${escapeHtml(data.value_field)}: ${s.value} mph`);
+          line.bindPopup(bits.join('<br>'));
+          line.addTo(m.layer);
+          coords.push(...latlngs);
+        });
+        setTimeout(() => m.map.invalidateSize(), 0);
+        if (coords.length) m.map.fitBounds(coords, { padding: [24, 24], maxZoom: 12 });
+        renderLegend(data.value_field);
+      })
+      .catch(err => { msgEl.textContent = 'Could not load a live sample: ' + err.message; });
+  }
+
+  if (selectedMode === 'network') loadNetwork(); else loadMismatches();
 })();
 </script>
 {% endblock %}

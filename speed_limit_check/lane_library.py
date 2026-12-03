@@ -447,12 +447,17 @@ def fetch_lanes_visualize_points(
     limit: Optional[int] = None, confirmed: bool = False,
 ) -> dict:
     """Single-model view for the /lanes page - "visualize a selected
-    model (with restrictions on fc, state)" (explicit ask). There's no
-    disagreement to rank by here (only one model, not a pair), so results
-    are ordered by functional_class ascending (major roads first) then
-    here_segment_id - a deterministic, usually-most-relevant-first
-    sample, since returning or rendering every segment in a state (up to
-    ~400K rows) is impractical either way."""
+    model (with restrictions on fc, state)," later sharpened to "we just
+    see the data... width assigned to different fcs, colors assigned to
+    ... number of lanes" - real line geometry (`geom_geojson`, the same
+    ST_ASGEOJSON(...) conversion quality_metrics.build_network_sample_query
+    and precision_sample.py's own segment_geojson already use), not just
+    a centroid point, since a styled road NETWORK is the point here, not
+    a point sample. There's no disagreement to rank by (only one model,
+    not a pair), so results are ordered by functional_class ascending
+    (major roads first) then here_segment_id - a deterministic, usually-
+    most-relevant-first sample, since returning or rendering every
+    segment in a state (up to ~400K rows) is impractical either way."""
     if not entry.archived_details_table:
         return {"kind": "error", "bq_error": "No table for this lanes model."}
     ds, tbl = entry.archived_details_table.split(".", 1)
@@ -471,7 +476,8 @@ def fetch_lanes_visualize_points(
         SELECT
             a.here_segment_id AS segment_id, a.direction AS direction, a.number_of_lanes AS number_of_lanes,
             r.street_name AS street_name, r.functional_class AS functional_class,
-            ST_Y(ST_CENTROID(r.shape_geom)) AS lat, ST_X(ST_CENTROID(r.shape_geom)) AS lon
+            ST_Y(ST_CENTROID(r.shape_geom)) AS lat, ST_X(ST_CENTROID(r.shape_geom)) AS lon,
+            ST_ASGEOJSON(r.shape_geom) AS geom_geojson
         FROM `{project}.{ds}.{tbl}` AS a
         JOIN `{project}.{MAPS_DATASET}.road_segments_{entry.state}` AS r ON a.here_segment_id = r.id
         WHERE {" AND ".join(where)}
@@ -490,5 +496,6 @@ def fetch_lanes_visualize_points(
     points = [{
         "segment_id": r.segment_id, "direction": r.direction, "number_of_lanes": r.number_of_lanes,
         "street_name": r.street_name, "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
+        "geom_geojson": r.geom_geojson,
     } for r in rows]
     return {"kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd, "truncated": truncated, "row_limit": row_limit}

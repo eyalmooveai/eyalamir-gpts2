@@ -12,7 +12,10 @@
   <span class="eyebrow">Selected model</span>
   <h3 style="margin:0 0 4px;">See it on the map</h3>
   <p id="lanes-map-message" style="color:var(--muted); font-size:0.82rem; margin:0 0 10px;">Loading&hellip;</p>
-  <div id="lanes-map" style="height:460px; border-radius:8px; border:1px solid var(--border); display:none;"></div>
+  <div style="position:relative;">
+    <div id="lanes-map" style="height:460px; border-radius:8px; border:1px solid var(--border); display:none;"></div>
+    <div id="lanes-legend" style="display:none; position:absolute; bottom:12px; left:12px; z-index:1000; background:var(--card-bg, #fff); border:1px solid var(--border); border-radius:8px; padding:8px 12px; box-shadow:0 2px 8px rgba(0,0,0,0.15); font-size:0.76rem;"></div>
+  </div>
   <div id="lanes-map-confirm" style="margin-top:10px;"></div>
 </div>
 
@@ -143,7 +146,7 @@
         msgEl.textContent = points.length
           ? `${points.length.toLocaleString()} segment${points.length === 1 ? '' : 's'}${truncNote} · ${data.gb < 0.01 ? '<0.01' : data.gb.toFixed(2)} GB / $${data.cost_usd.toFixed(4)}`
           : 'No segments match these filters.';
-        if (!points.length) { mapEl.style.display = 'none'; return; }
+        if (!points.length) { mapEl.style.display = 'none'; legendEl.style.display = 'none'; return; }
         if (typeof L === 'undefined') { msgEl.textContent += ' (Map library failed to load.)'; return; }
 
         mapEl.style.display = 'block';
@@ -151,29 +154,82 @@
         const map = L.map('lanes-map', { scrollWheelZoom: false });
         L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
         const layer = L.layerGroup().addTo(map);
-        const lanesCounts = points.map(p => p.number_of_lanes).filter(n => typeof n === 'number');
-        const minLanes = lanesCounts.length ? Math.min(...lanesCounts) : 1;
-        const maxLanes = lanesCounts.length ? Math.max(...lanesCounts) : 1;
-        const accent = getComputedStyle(document.documentElement).getPropertyValue('--moove-teal').trim() || '#00b5ad';
         const coords = [];
+        let drewAnyLine = false;
         points.forEach(p => {
-          const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
-          if (Number.isNaN(lat) || Number.isNaN(lon)) return;
-          coords.push([lat, lon]);
-          const frac = maxLanes > minLanes ? (p.number_of_lanes - minLanes) / (maxLanes - minLanes) : 0.5;
-          const radius = 4 + frac * 10;
-          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: accent, fillOpacity: 0.75 });
+          const latlngs = lineLatLngs(p.geom_geojson);
+          const bucket = lanesBucket(p.number_of_lanes);
+          const color = LANES_COLORS[bucket] || '#888';
+          const width = widthForFc(p.functional_class);
           const bits = [`<strong>${escapeHtml(p.street_name || p.segment_id)}</strong>`];
           bits.push(`${p.number_of_lanes} lane${p.number_of_lanes === 1 ? '' : 's'} · direction ${p.direction}`);
           if (p.functional_class != null) bits.push(`FC ${p.functional_class}`);
-          bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
-          marker.bindPopup(bits.join('<br>'));
-          marker.addTo(layer);
+          if (latlngs.length >= 2) {
+            drewAnyLine = true;
+            const line = L.polyline(latlngs, { color, weight: width, opacity: 0.85 });
+            const lat = latlngs[0][0], lon = latlngs[0][1];
+            bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
+            line.bindPopup(bits.join('<br>'));
+            line.addTo(layer);
+            coords.push(...latlngs);
+          } else {
+            // No usable line geometry for this row - fall back to a point
+            // at its centroid rather than silently dropping it.
+            const lat = parseFloat(p.lat), lon = parseFloat(p.lon);
+            if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+            coords.push([lat, lon]);
+            const marker = L.circleMarker([lat, lon], { radius: 5, color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.85 });
+            bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
+            marker.bindPopup(bits.join('<br>'));
+            marker.addTo(layer);
+          }
         });
         setTimeout(() => map.invalidateSize(), 0);
         if (coords.length) map.fitBounds(coords, { padding: [24, 24], maxZoom: 14 });
+        renderLegend();
       })
       .catch(err => { msgEl.textContent = 'Could not load: ' + err.message; });
+  }
+
+  // --- Styling: width by functional class, color by lane count -----------
+  // "We just see the data... width assigned to different fcs, colors
+  // assigned to ... number of lanes" (explicit).
+
+  const FC_WIDTH = { 1: 7, 2: 5, 3: 4, 4: 3, 5: 2 };
+  function widthForFc(fc) { return FC_WIDTH[fc] || 2; }
+
+  const LANES_BUCKETS = ['1', '2', '3', '4+'];
+  const LANES_COLORS = { '1': '#c6dbef', '2': '#6baed6', '3': '#2171b5', '4+': '#08306b' };
+  function lanesBucket(n) {
+    if (n == null) return null;
+    if (n <= 1) return '1';
+    if (n === 2) return '2';
+    if (n === 3) return '3';
+    return '4+';
+  }
+
+  // GeoJSON LineString -> Leaflet [[lat,lon],...] - same ST_ASGEOJSON(shape_geom)
+  // + .coordinates convention quality.html's own lineCoords() uses for
+  // segment geometry (renamed locally - this page has its own script scope).
+  function lineLatLngs(geojsonStr) {
+    try {
+      const g = typeof geojsonStr === 'string' ? JSON.parse(geojsonStr) : geojsonStr;
+      const coords = (g && g.coordinates) ? g.coordinates : [];
+      return coords.map(c => [c[1], c[0]]);
+    } catch (e) { return []; }
+  }
+
+  const legendEl = document.getElementById('lanes-legend');
+  function renderLegend() {
+    legendEl.style.display = 'block';
+    legendEl.innerHTML = `
+      <div style="font-weight:600; margin-bottom:4px;">Number of lanes</div>
+      ${LANES_BUCKETS.map(b => `
+        <div style="display:flex; align-items:center; gap:6px; margin-top:2px;">
+          <span style="display:inline-block; width:16px; height:3px; background:${LANES_COLORS[b]};"></span>
+          <span>${escapeHtml(b)}</span>
+        </div>`).join('')}
+      <div style="margin-top:6px; color:var(--muted);">Line width: functional class (thicker = major road)</div>`;
   }
 })();
 </script>

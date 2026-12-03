@@ -82,6 +82,7 @@ from quality_metrics import (
     default_table_name,
     fetch_custom_metric,
     fetch_custom_sample,
+    fetch_network_sample,
     fetch_quality_metrics,
     fetch_sample_mismatches,
     full_table_name,
@@ -169,7 +170,7 @@ NAV_TABS = {
         ("Run", "/speed-limits-evaluator"),
     ],
     "lanes": [
-        ("Visualize", "/lanes"),
+        ("Explore", "/lanes"),
         ("Compare", "/models/compare-map?model_type=lanes"),
     ],
 }
@@ -241,6 +242,14 @@ EVALUATOR_MAX_JOBS_IN_MEMORY = 20  # cap on live threading.Event registry - old 
 # for actually processing, so it stays cheap and the map stays responsive
 # regardless of how large a real run is configured for.
 PREVIEW_MAX_SEGMENTS = 300
+
+# Cap on Explore's "Network" view (quality_network_sample) - "just see the
+# data," a capped, viewport-independent sample like every other map in this
+# app, not an exhaustive network render. Sized a bit larger than
+# PREVIEW_MAX_SEGMENTS: these are rendered as lines, not unclustered point
+# markers, so more of them stays legible, and ORDER BY functional_class ASC
+# already front-loads the arterial roads a capped sample most needs to show.
+NETWORK_SAMPLE_MAX_SEGMENTS = 1500
 
 # Load once at startup (not just inside run_pipeline's background thread) so
 # GOOGLE_MAPS_API_KEY is available for embedding in a page - e.g. the
@@ -922,6 +931,14 @@ def explore_page():
     if selected_param1 == int(selected_param1):
         selected_param1 = int(selected_param1)  # "10" in the form, not "10.0"
     selected_states = request.args.get("states", "").strip()
+    # "Mismatches" (the original, vs. OSM/HERE/observed) or "Network" ("we
+    # just see the data... width by fc, color by speed limit" - explicit) -
+    # a real GET param like every other filter here, so reloading/bookmarking
+    # a mode sticks, same convention this page's table/metric/states/param1
+    # already follow.
+    selected_mode = request.args.get("mode", "").strip()
+    if selected_mode not in ("mismatches", "network"):
+        selected_mode = "mismatches"
 
     return render_template(
         "explore.html",
@@ -933,6 +950,7 @@ def explore_page():
         selected_metric=selected_metric,
         selected_param1=selected_param1,
         selected_states=selected_states,
+        selected_mode=selected_mode,
         us_state_codes=US_STATE_CODES,
     )
 
@@ -1536,6 +1554,45 @@ def quality_sample_mismatches():
         "shown": len(rows),
         "cap": PREVIEW_MAX_SEGMENTS,
         "metric_name": next(m["name"] for m in QUALITY_METRICS if m["key"] == metric_key),
+    })
+
+
+@app.route("/speed-limits/network-sample")
+def quality_network_sample():
+    """JSON for Explore's "Network" view - "we just see the data...
+    width assigned to different fcs, colors assigned to different speed
+    limits" (explicit) - a capped sample of real segments styled by
+    their own raw attributes (functional_class -> line width,
+    `value_field` -> line color), not a mismatch/comparison view the way
+    /speed-limits/sample-mismatches is. Same filter query params as that
+    endpoint (table/infer_field/states/fc/zip/counties - no metric/
+    param1/param2, since there's no condition to match here).
+    `value_field` defaults to the table's own currently-configured
+    inferred field (the same selector Explore's filters card already
+    exposes) rather than adding a second "what to color by" control."""
+    base, err = _quality_filters_from_args(request.args, require_infer_field=True)
+    if err:
+        return err
+    value_field = (request.args.get("value_field") or base.infer_field).strip()
+    try:
+        rows = fetch_network_sample(base, value_field, NETWORK_SAMPLE_MAX_SEGMENTS)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+
+    return jsonify({
+        "segments": [
+            {
+                "segment_id": r.get("here_segment_id"), "street_name": r.get("street_name"),
+                "functional_class": r.get("functional_class"), "state": r.get("state"),
+                "value": r.get("value"), "geom_geojson": r.get("geom_geojson"),
+            }
+            for r in rows
+        ],
+        "shown": len(rows),
+        "cap": NETWORK_SAMPLE_MAX_SEGMENTS,
+        "value_field": value_field,
     })
 
 

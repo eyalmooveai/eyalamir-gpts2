@@ -1939,9 +1939,11 @@
       `nav_tabs` (injected by `_inject_nav_context()`), so a future
       model's tab set is a `NAV_TABS` entry, never a template edit.
       Speed Limits keeps its original 5 (Quality/Explore/Agent/Deploy/
-      Run) plus a new 6th, Compare; Lanes gets two, Visualize + Compare.
-      Both models' "Compare" tabs point at the SAME route with a
-      different `model_type` query param - one implementation.
+      Run) plus a new 6th, Compare; Lanes gets two, Explore + Compare
+      (renamed from "Visualize" once `/lanes` itself became an Explore-
+      style raw-data view - see the follow-up below). Both models'
+      "Compare" tabs point at the SAME route with a different
+      `model_type` query param - one implementation.
     - **`/models/compare-map`** (`compare_map.html`) is the new full
       page - a state -> model A -> model B -> column picker (backed by
       a new `/models/all`, which flattens list_periods+list_tags - or
@@ -1981,6 +1983,60 @@
     - `Dockerfile` needs no change for this follow-up -
       `templates/compare_map.html` is covered by the existing
       `COPY templates/ templates/` line.
+  - **Follow-up: "we need a visualization tab, perhaps Explore is the
+    one, where we just see the data (different from Quality) - width
+    assigned to different fcs, colors assigned to different speed
+    limits (or number of lanes). Is this already done somewhere?"**
+    Confirmed it wasn't: every existing map in this app (Explore's own
+    sample map, Quality's issue map, the sign-checker result map, the
+    original Lanes point view) plots points sized/colored by DISAGREEMENT
+    magnitude or a flat accent color - none render the real road NETWORK
+    styled by a segment's own raw attributes. The one place that already
+    draws real segment geometry as a line (`quality.html`'s sign-detail
+    mini-map, via `ST_ASGEOJSON(geom)` + a `lineCoords()`-style helper -
+    see `precision_sample.py`'s own `segment_geojson` field) is a single-
+    observation popup, not a network view - this is what both pages
+    below adapt that same geometry-to-Leaflet-coordinates conversion
+    into, at a capped, viewport-independent sample (same "capped sample,
+    not an exhaustive render" philosophy every map in this app already
+    follows, not a new pan/zoom-driven query pattern).
+    - **Explore** (`/explore`) gained a `mode` GET param (`mismatches`,
+      the original behavior, or `network`) - a real query-string filter
+      like every other one on this page, so reloading/bookmarking a mode
+      sticks. `quality_metrics.build_network_sample_query()`/
+      `fetch_network_sample()` (new, mirroring `build_sample_mismatches_query`'s
+      shape but with no metric/magnitude condition at all - there's
+      nothing to compare here) return a capped
+      (`app.py.NETWORK_SAMPLE_MAX_SEGMENTS`, 1500 - sized larger than
+      `PREVIEW_MAX_SEGMENTS` since lines read fine at this volume where
+      unclustered point markers wouldn't) sample ordered by
+      `functional_class ASC` (major roads first), each row carrying
+      `ST_ASGEOJSON(geom)` for real line rendering. `value_field`
+      (what colors the line) defaults to the table's own currently-
+      configured inferred field rather than adding a second "what to
+      color by" selector - the existing Table/Inferred-field pickers do
+      double duty. Styled width-by-`functional_class` (1=thickest) and
+      color-by-speed-bucket (`<25`/`25-34`/`35-44`/`45-54`/`55-64`/`65+`,
+      a fixed blue-to-red ramp) with a legend overlay, same floating-
+      panel placement convention `/models/compare-map`'s own legend
+      uses. Picking "Network" mode hides the Metric/threshold fields
+      (nothing to compare), leaving Table/States in play for both modes.
+    - **Lanes' `/lanes` page** (nav-labeled "Explore," see above) was
+      ALREADY fetching `functional_class`/`number_of_lanes` per segment
+      for its filters - `lane_library.fetch_lanes_visualize_points()`
+      now also selects `ST_ASGEOJSON(r.shape_geom) AS geom_geojson`, and
+      `lanes.html` draws `L.polyline` (width by functional_class, same
+      convention as Explore) colored by a lane-count bucket
+      (`1`/`2`/`3`/`4+`, a sequential blue ramp - lighter/fewer lanes to
+      darker/more, deliberately NOT the red-for-high severity ramp the
+      Compare map's diff buckets use, since more lanes isn't "worse")
+      with a matching legend, instead of the flat-teal circleMarker
+      points it drew before. A row with no usable line geometry still
+      falls back to a point at its centroid rather than silently
+      vanishing from the map.
+    - `Dockerfile` needs no change for this follow-up either - both
+      touched templates are covered by the existing `COPY templates/
+      templates/` line, and no new Python module was added.
 
 - `~/Claude/MooveAI/` already exists on the machine this is worked on and
   is where all local checkouts/deployments of this repo live - the repo
