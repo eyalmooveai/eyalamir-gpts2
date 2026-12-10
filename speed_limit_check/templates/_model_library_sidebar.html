@@ -526,12 +526,20 @@
     document.getElementById('mlib-state-count').textContent = `${matches.length} of ${allStates.length} states`;
     const shown = matches.slice(0, 8);
     const countNoun = modelType === 'lanes' ? 'period' : 'run';
-    document.getElementById('mlib-state-list').innerHTML = shown.map(s => `
+    // allStates is already server-sorted "US" (nationwide) first when it
+    // exists (_sort_states_us_first in app.py) - add a visual barrier
+    // right after it so it reads as a distinct top choice, not just an
+    // alphabetical fluke (explicit: "always put US first, separated by a
+    // barrier horizontal line, then all states").
+    document.getElementById('mlib-state-list').innerHTML = shown.map((s, i) => {
+      const divider = (i === 1 && shown[0].state === 'US') ? '<hr style="margin:4px 0; border:none; border-top:1px solid var(--border);">' : '';
+      return divider + `
       <div class="model-lib-option-row" data-state="${escapeHtml(s.state)}">
         <span class="code">${escapeHtml(s.state)}</span>
         <span class="name">${escapeHtml(STATE_NAMES[s.state] || '')}</span>
         <span class="count">${s.run_count} ${countNoun}${s.run_count === 1 ? '' : 's'}</span>
-      </div>`).join('') + (matches.length > 8 ? `<p class="hint" style="font-size:0.7rem; color:var(--muted); margin:4px 0 0;">+ ${matches.length - 8} more - keep typing to narrow</p>` : '');
+      </div>`;
+    }).join('') + (matches.length > 8 ? `<p class="hint" style="font-size:0.7rem; color:var(--muted); margin:4px 0 0;">+ ${matches.length - 8} more - keep typing to narrow</p>` : '');
     document.querySelectorAll('#mlib-state-list .model-lib-option-row').forEach(el => {
       el.addEventListener('click', () => selectState(el.dataset.state));
     });
@@ -1125,7 +1133,7 @@
     const points = data.points || [];
     const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
     const truncNote = data.truncated
-      ? ` &middot; showing the top ${data.row_limit.toLocaleString()} by size - more match these filters`
+      ? ` &middot; showing the top ${data.row_limit.toLocaleString()} by largest disagreement (|diff|) - more match these filters`
       : '';
     statusEl.innerHTML = `<span class="badge ok" style="display:inline-block;">${points.length.toLocaleString()} point${points.length === 1 ? '' : 's'} &middot; ${gbText} / ${costText}${truncNote}</span>`;
 

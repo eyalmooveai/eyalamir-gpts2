@@ -98,6 +98,7 @@ from model_library import (
     MAX_COMPARE_MODELS,
     bytes_to_gb_cost,
     compare_models,
+    fetch_functional_class_population,
     fetch_pair_disagreement_map,
     find_model,
     list_common_columns,
@@ -107,6 +108,7 @@ from model_library import (
 )
 from lane_library import (
     compare_lanes_pairs,
+    fetch_lanes_functional_class_population,
     fetch_lanes_pair_disagreement_map,
     fetch_lanes_visualize_points,
     list_lanes_common_columns,
@@ -1921,6 +1923,20 @@ def _sql_console_response(text: str):
     })
 
 
+def _sort_states_us_first(states: list) -> list:
+    """"In the app, in any list of states, always put US first... then
+    all states" (explicit) - nationwide is a legitimate archived "state"
+    value in this registry (confirmed live:
+    calc_archive.model_registry_results has a real state='US' row, and
+    lanes' own per-state table discovery could pick one up the same way
+    in the future), but sorting plain alphabetically buries it between
+    TX and UT. Used wherever a full state list is rendered as a real
+    single-state picker (not a free-text multi-state CSV filter like the
+    Quality/Explore/Evaluator pages' own "states" field, which has no
+    single "nationwide" concept to begin with)."""
+    return sorted(states, key=lambda s: (s.state != "US", s.state))
+
+
 @app.route("/models/states", methods=["GET"])
 def models_states():
     """Step 1 of the model-library sidebar's cascading picker
@@ -1936,7 +1952,7 @@ def models_states():
         states = list_lanes_states(DEFAULT_PROJECT) if model_type == "lanes" else list_states(DEFAULT_PROJECT)
     except Exception as e:
         return jsonify({"error": f"Could not load states: {type(e).__name__}: {e}"}), 500
-    return jsonify({"states": [s.to_json() for s in states]})
+    return jsonify({"states": [s.to_json() for s in _sort_states_us_first(states)]})
 
 
 @app.route("/models/periods", methods=["GET"])
@@ -2275,6 +2291,38 @@ def models_compare_map():
     return jsonify(result)
 
 
+@app.route("/models/compare/fc-population", methods=["GET"])
+def models_compare_fc_population():
+    """Total segment population per functional_class for entry_a's own
+    road network - "when showing numbers, include also percentage from
+    the right class of items... is 870 higher or lower than it should be
+    if the distribution was uniform" (explicit). The differences map's
+    own breakdown only ever shows raw disagreement counts per FC - this
+    is the denominator needed to turn that into a rate (disagreements /
+    that class's own total segment count), the only way to tell whether
+    a class is actually over- or under-represented rather than just
+    being a bigger class to begin with. Both sides of a pair share the
+    same road network, so only key_a is needed. Cheap (see
+    fetch_functional_class_population's own docstring) - no cost-confirm
+    gate, same posture as this app's other population-count queries."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
+    key_a = (request.args.get("key_a") or "").strip()
+    if not key_a:
+        return jsonify({"error": "Missing key_a."}), 400
+    chosen, err = _resolve_models_by_keys([key_a], model_type)
+    if err:
+        return err
+    entry_a = chosen[0]
+    try:
+        if model_type == "lanes":
+            population = fetch_lanes_functional_class_population(DEFAULT_PROJECT, entry_a)
+        else:
+            population = fetch_functional_class_population(DEFAULT_PROJECT, entry_a)
+    except Exception as e:
+        return jsonify({"error": f"Could not load functional-class population: {type(e).__name__}: {e}"}), 500
+    return jsonify({"population": population})
+
+
 @app.route("/models/compare/precision-check", methods=["POST"])
 def models_compare_precision_check():
     """Launches a precision-sample ("quality checker") run against an
@@ -2398,13 +2446,18 @@ def lanes_page():
     lanes_states = []
     lanes_periods = []
     try:
-        lanes_states = list_lanes_states(DEFAULT_PROJECT)
+        lanes_states = _sort_states_us_first(list_lanes_states(DEFAULT_PROJECT))
     except Exception as e:
         lanes_error = f"Could not load lanes states: {type(e).__name__}: {e}"
 
     selected_state = (request.args.get("state") or "").strip().upper()
     if not selected_state and lanes_states:
-        selected_state = lanes_states[0].state
+        # Default to the first REAL state, not nationwide, even though
+        # _sort_states_us_first() puts "US" first in the picker's own
+        # display order - defaulting a fresh page load to a specific
+        # state is more useful here than defaulting to nationwide.
+        non_us = [s for s in lanes_states if s.state != "US"]
+        selected_state = (non_us[0] if non_us else lanes_states[0]).state
 
     if selected_state and not lanes_error:
         try:

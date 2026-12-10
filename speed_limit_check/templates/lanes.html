@@ -31,7 +31,15 @@
       <div>
         <label for="state">State</label>
         <select id="state" name="state">
-          {% for s in lanes_states %}<option value="{{ s.state }}" {% if s.state == selected_state %}selected{% endif %}>{{ s.state }} ({{ s.run_count }} period{{ '' if s.run_count == 1 else 's' }})</option>{% endfor %}
+          {# lanes_states is already server-sorted "US" (nationwide) first
+             when it exists (_sort_states_us_first in app.py) - a barrier
+             right after it so it reads as a distinct top choice, not an
+             alphabetical fluke (explicit: "always put US first,
+             separated by a barrier horizontal line, then all states"). #}
+          {% for s in lanes_states %}
+            {% if loop.index0 == 1 and lanes_states[0].state == 'US' %}<option disabled>──────────</option>{% endif %}
+            <option value="{{ s.state }}" {% if s.state == selected_state %}selected{% endif %}>{{ s.state }} ({{ s.run_count }} period{{ '' if s.run_count == 1 else 's' }})</option>
+          {% endfor %}
           {% if not lanes_states %}<option value="" selected>No lanes states archived yet</option>{% endif %}
         </select>
       </div>

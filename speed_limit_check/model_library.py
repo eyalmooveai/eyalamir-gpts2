@@ -1123,3 +1123,37 @@ def fetch_pair_disagreement_map(
         "kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd,
         "truncated": truncated, "row_limit": row_limit,
     }
+
+
+def fetch_functional_class_population(project: str, entry: ModelEntry) -> dict[int, int]:
+    """Total segment COUNT per functional_class across entry's ENTIRE
+    archived_details_table, no filters - the real population denominator
+    behind "is this functional class over/under-represented among the
+    plotted disagreements, relative to its own share of the road
+    network" (explicit: "is 870 higher or lower than it should be if the
+    distribution was uniform" - the raw disagreement counts alone can't
+    answer that, since FC2 might just be far more common than FC1 to
+    begin with). Confirmed live: ~0.28 GB for the nationwide table, a
+    fraction of that for any single state - cheap enough to run with no
+    $10 confirmation gate, same posture this app's other population-count
+    queries already have (e.g. the RMSE gauges' domain_counts). Cached
+    (bq_cache, keyed by the table's own `modified` timestamp, same
+    invalidation convention _pair_cache_key already uses) since this
+    doesn't change until the table itself is re-archived."""
+    if not entry.archived_details_table:
+        return {}
+    ds, tbl = entry.archived_details_table.split(".", 1)
+    client = bigquery.Client(project=project)
+    try:
+        mtime = client.get_table(f"{project}.{ds}.{tbl}").modified.isoformat()
+    except Exception:
+        mtime = None
+    key = bq_cache.cache_key("model_fc_population", entry.key, mtime)
+
+    def _fetch():
+        sql = f"SELECT functional_class, COUNT(*) AS cnt FROM `{project}.{ds}.{tbl}` GROUP BY functional_class"
+        rows = client.query(sql).result()
+        return [{"functional_class": r.functional_class, "cnt": r.cnt} for r in rows]
+
+    rows = bq_cache.cached_query(key, _fetch)
+    return {r["functional_class"]: r["cnt"] for r in rows if r["functional_class"] is not None}

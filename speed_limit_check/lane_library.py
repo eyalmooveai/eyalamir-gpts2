@@ -570,3 +570,33 @@ def fetch_lanes_visualize_points(
         "geom_geojson": r.geom_geojson,
     } for r in rows]
     return {"kind": "results", "points": points, "gb": gb, "cost_usd": cost_usd, "truncated": truncated, "row_limit": row_limit}
+
+
+def fetch_lanes_functional_class_population(project: str, entry: ModelEntry) -> dict[int, int]:
+    """Lanes' own version of model_library.fetch_functional_class_population()
+    - the real population denominator behind "is this functional class
+    over/under-represented among the plotted disagreements" (explicit).
+    Lanes' own archived_details_table has no functional_class (see this
+    module's docstring - that lives in maps.road_segments_<state>), so
+    this counts segments there directly rather than joining through the
+    lanes table at all - the population of road segments by functional
+    class in this state doesn't depend on which lanes snapshot is being
+    compared. Cached the same way (bq_cache, keyed by the topology
+    table's own `modified` timestamp)."""
+    if not entry.state:
+        return {}
+    client = bigquery.Client(project=project)
+    table = f"road_segments_{entry.state}"
+    try:
+        mtime = client.get_table(f"{project}.{MAPS_DATASET}.{table}").modified.isoformat()
+    except Exception:
+        mtime = None
+    key = bq_cache.cache_key("lanes_fc_population", entry.state, mtime)
+
+    def _fetch():
+        sql = f"SELECT functional_class, COUNT(*) AS cnt FROM `{project}.{MAPS_DATASET}.{table}` GROUP BY functional_class"
+        rows = client.query(sql).result()
+        return [{"functional_class": r.functional_class, "cnt": r.cnt} for r in rows]
+
+    rows = bq_cache.cached_query(key, _fetch)
+    return {r["functional_class"]: r["cnt"] for r in rows if r["functional_class"] is not None}

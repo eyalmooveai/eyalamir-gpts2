@@ -75,6 +75,41 @@
   Lanes, ...) to add both is a real, separate pass of its own, not
   something to rush through inside an unrelated change. Flag it
   explicitly rather than silently leaving it undone.
+- **Standing rule, explicit: "in any list of states always put US first,
+  separated by a barrier horizontal line, then all states."** "US" is a
+  real, legitimate archived "state" value in this app's registries, not
+  a placeholder - confirmed live (`calc_archive.model_registry_results`
+  has a real `state='US'` row for nationwide archives; lanes' own
+  per-state table discovery could pick one up the same way once a
+  nationwide lanes snapshot exists, via the identical 2-letter-code
+  regex `_list_lanes_feature_tables` already uses) - so sorting a state
+  list plain alphabetically silently buries "US" between "TX" and "UT"
+  instead of surfacing it as the deliberate top-level choice it is.
+  `app.py`'s `_sort_states_us_first(states)` (`sorted(states, key=lambda
+  s: (s.state != "US", s.state))`) is the one shared place this is
+  decided - applied in `/models/states` (feeds both
+  `/models/compare-map`'s `#cmp-state` select and the Model Registry
+  Compare sidebar's own state list, speed-limits AND lanes alike) and in
+  `lanes_page()`'s own `lanes_states`. Each consumer then renders a
+  visual divider right after the first entry, but only when that first
+  entry actually is "US" (never an unconditional divider) - a disabled
+  `<option>──────────</option>` for a real `<select>`
+  (`compare_map.html`, `lanes.html`), a plain `<hr>` for the sidebar's
+  own custom div-based list (`_model_library_sidebar.html`'s
+  `renderStates()`). Scoped to actual single-state PICKER lists where
+  nationwide is a real, selectable choice - NOT the Quality/Explore/
+  Evaluator pages' own free-text "states" field (a multi-state CSV
+  filter with no single "nationwide" concept, backed by a plain
+  `US_STATE_CODES` enumeration that doesn't include "US" as a value to
+  begin with) and not a native `<datalist>` (no browser support for a
+  visual divider there regardless - the Quality page's own precision-
+  sample state field already puts "US" first in its datalist for other
+  reasons, but was left without a divider since one can't be rendered).
+  `lanes_page()`'s own "no state in the URL - pick a default" fallback
+  deliberately skips "US" when choosing that default (defaults to the
+  first REAL state, falling back to "US" only if it's the sole entry) -
+  this ordering rule is about DISPLAY position in the picker, not about
+  changing what a fresh page load defaults to.
 - This app is "Archimedes", MooveAI's platform for data science on
   movement data - a window into how MooveAI's road-intelligence models
   work, their results, and their performance (not just a "quality
@@ -2243,12 +2278,10 @@
       already uses, just a point-in-polygon lookup instead of a filter).
       **Deliberately on-demand, per row, never eager for the whole
       batch** - a new `GET /speed-limits/precision-sample/<job_id>/segment-context`
-      route, called only when a user clicks that row's own "Context"
-      link (`togglePrecisionSegmentContext()`, cached per segment id so
-      a second click doesn't re-fetch). Needed the job record to carry
-      `table`/`dataset` (the archive dataset for a Compare-launched run
-      is NOT `DEFAULT_DATASET`) and a `results_by_id` map of the FULL
-      per-segment result (not just the lightweight
+      route. Needed the job record to carry `table`/`dataset` (the
+      archive dataset for a Compare-launched run is NOT
+      `DEFAULT_DATASET`) and a `results_by_id` map of the FULL per-
+      segment result (not just the lightweight
       `summarize_segment_result()` row) so this works while the run is
       still RUNNING, before `payload["results"]` exists - both added to
       `_new_precision_job()`/`_append_precision_segment_rows()`.
@@ -2263,6 +2296,110 @@
       selection model (no stored "current segment" state) - each click is
       its own one-shot action, simplest version of "push the list to the
       map and vice versa" that needed no new backend data.
+  - **Follow-up, two real bugs from the round above, both caught live**:
+    "when I press Context I get something broken that then closes right
+    away" and "the map does not draw even after pressing repeatedly on
+    Update."
+    - **Context closing itself**: root cause - the per-row "Context" link
+      opened a hidden `<tr>` below the row, but
+      `renderPrecisionSegmentsTable()` fully rebuilds the table's
+      `innerHTML` on every ~2s poll tick while the run is live (new
+      segments keep arriving), which reset that hidden row back to
+      closed every single tick - "closes right away" was literally the
+      very next poll. Fixed by removing the expand-row design entirely
+      (see the next bullet) in favor of a cache that IS the render
+      source of truth: `precisionContextCache[segment_id]` holds the
+      loaded (or errored, or absent) result, and
+      `precisionContextCellsHtml()` reads straight from it on every
+      single render pass - there's no separate "was this open" flag to
+      forget to restore, because the content itself is simply always
+      drawn from whatever the cache currently holds.
+    - **Map not drawing on repeated Update clicks**: root cause - this
+      card's cost-confirmation prompt (`#cmp-map-confirm`'s own "Yes, run
+      it" button) renders well ABOVE the floating filter panel the
+      Update button lives in, easy to never notice - so clicking Update
+      again just re-estimates forever rather than ever running
+      (confirmed NOT a JS crash: the full render pipeline, including this
+      session's marker-cluster/line-threshold changes, was replayed
+      against a stubbed Leaflet + a real HTTP origin with synthetic
+      `/models/compare/map` responses and completed with zero errors).
+      Fixed by making the SAME Update button the user is actually
+      clicking become the confirm action too: once an estimate comes
+      back, `#cmp-map-update-btn`'s own label changes to "Confirm ~$X -
+      click to run" and its `onclick` switches to the confirmed call, so
+      repeated clicks on that one button eventually run the query
+      regardless of whether the separate badge/button elsewhere was ever
+      noticed - verified end-to-end (stubbed network): click 1 returns a
+      cost estimate and relabels the button, click 2 on that same button
+      runs the confirmed query and renders results.
+  - **Follow-up, explicit: "the table still does not include columns i
+    asked to add" (the neighbor-context/city-state data above had been
+    built as a click-to-expand hidden row, not real columns) and
+    "filtering by a column value should be above that column, not in a
+    checkbox."** Both addressed by a genuine restructure, not a patch:
+    - **City/state, Prev (+-N), Next (+-N) are now real, always-visible
+      columns** - each starts as a "Load" link (still on-demand, per row,
+      never eager for the whole batch - same cost reasoning as before);
+      clicking it populates all three cells for that row at once from the
+      one shared fetch. `precisionContextCellsHtml(segId)` is the single
+      function that decides what every one of these three cells shows
+      (a "Load" link, "Loading...", the real values, or an error badge)
+      purely from `precisionContextCache`/`precisionContextLoading`'s
+      current state - called fresh on every render, which is also what
+      makes a loaded row survive the next poll tick for free (see the
+      bug above). Prev/Next show each neighbor's own Model value only
+      (closest first), joined by `middot`, with a hover tooltip giving
+      that neighbor's street name/segment id/OSM/HERE - kept compact
+      since N can be up to 10 per side.
+    - **The "only with sign" filter and the "+-N" neighbor-count control
+      both moved INSIDE the table's own header**, in a dedicated filter
+      row directly above their respective columns (+-N sits above
+      Prev, since it governs both Prev and Next and they're adjacent) -
+      a plain native checkbox/number input, not a new widget. Since that
+      header rebuilds along with the rest of the table on every poll
+      tick, `renderPrecisionSegmentsTable()` captures both controls'
+      live values (checked state, N) at the TOP of the function - same
+      pattern already used for the scroll position - and re-applies them
+      in the freshly-built markup, so neither silently resets every ~2s.
+  - **Follow-up, explicit: "when showing numbers, include also
+    percentage from the right class of items... is 870 higher or lower
+    than it should be if the distribution was uniform?"** A raw
+    disagreement count per functional class/severity bucket can't answer
+    that by itself (FC2 might just be a much bigger class than FC1 to
+    begin with) - needed the REAL population behind each bucket, not
+    just what's plotted:
+    - **By functional class**: `model_library.fetch_functional_class_population()` /
+      `lane_library.fetch_lanes_functional_class_population()` - a plain
+      `COUNT(*) GROUP BY functional_class` over entry_a's own ENTIRE
+      table (speed limits) or `maps.road_segments_<state>` (lanes, which
+      has no functional_class of its own - see that module's docstring).
+      Confirmed live: ~0.28 GB for the nationwide table, a fraction of
+      that per state - cheap enough for no $10 confirm gate, same
+      posture as this app's other population-count queries (e.g. the
+      RMSE gauges' `domain_counts`). Cached via `bq_cache`, keyed by the
+      table's own `modified` timestamp (same invalidation convention
+      `model_library._pair_cache_key` already uses). Served by
+      `GET /models/compare/fc-population` (both sides of a pair share one
+      road network, so only `key_a` is needed).
+    - **By severity bucket**: reuses `reportState.pair.histogram` -
+      already fetched for the Report (the FULL aggregate across every
+      compared segment, not the capped sample) - zero extra query.
+    - Both breakdowns now show `count (X% of what's shown)` plus, once
+      the population loads, `Yx expected (over-/under-/about
+      represented)` - "expected" = what that bucket's count would be if
+      the shown total were split proportionally to that bucket's own
+      share of the population, computed ONLY over the buckets actually
+      present (so a class/bucket the user's own filters already exclude
+      entirely never misreads as "under-represented" for simply not
+      being there). `renderBreakdown()` renders once immediately with
+      plain counts (fast first paint), then again once the population
+      fetch resolves.
+  - **Follow-up, real question: "'top 1,000 by size' - what do you
+    mean? size=length?"** - genuinely ambiguous wording, now fixed in
+    all 3 places it appears (`compare_map.html` x2, `_model_library_sidebar.html`):
+    "size" meant the disagreement's own magnitude (`abs_diff`, what the
+    underlying query's `ORDER BY` actually sorts by), not segment length
+    - reworded to "top N by largest disagreement (|diff|)".
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October
