@@ -832,6 +832,8 @@
     const elapsedS = compareRunStartedAt ? Math.round((Date.now() - compareRunStartedAt) / 1000) : null;
     const elapsedNote = elapsedS != null ? ` &middot; running ${elapsedS}s` : '';
     const cachedNote = status.current_pair_cached ? ' &middot; <span class="badge ok" style="display:inline-block;">cached - no new query</span>' : '';
+    const stageNote = status.current_pair_stage === 'summary' ? ' &middot; computing summary/histogram'
+      : status.current_pair_stage === 'sample' ? ' &middot; fetching worst-first sample' : '';
     const pct = status.current_pair_progress;
     // See compare_map.html's own identical comment: total_bytes_processed
     // becomes known almost immediately and then sits fixed for the job's
@@ -844,10 +846,19 @@
       ? `<div style="background:var(--border); border-radius:4px; height:8px; overflow:hidden;"><div style="background:var(--accent, #3b82f6); height:100%; width:${Math.round(pct * 100)}%; transition:width 0.3s;"></div></div>
          <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${Math.round(pct * 100)}% of this pair's current stage</p>`
       : '<div class="progress-indeterminate"></div>';
+    // "Break it into parts, show each result" (explicit) - a pair's own
+    // aggregate (summary + histogram) typically lands well before its
+    // separate sample query does; preview it here instead of making the
+    // whole modal show nothing but a spinner until every pair finishes.
+    const pairs = status.pairs || [];
+    const previewHtml = pairs.length ? `
+      <p style="margin:14px 0 4px; font-size:0.78rem; font-weight:600; color:var(--muted);">Preview (still running)</p>
+      ${pairs.map((p, idx) => renderPairDetail(p, status.column, idx, true)).join('')}` : '';
     body.innerHTML = `
-      <p style="margin:0 0 6px;">Pair ${pairNum} of ${pairsTotal}${status.current_pair_label ? ` &middot; <code>${escapeHtml(status.current_pair_label)}</code>` : ''}&hellip;${elapsedNote}${cachedNote}</p>
+      <p style="margin:0 0 6px;">Pair ${pairNum} of ${pairsTotal}${status.current_pair_label ? ` &middot; <code>${escapeHtml(status.current_pair_label)}</code>` : ''}&hellip;${stageNote}${elapsedNote}${cachedNote}</p>
       <p class="hint" style="font-size:0.78rem; color:var(--muted); margin:0 0 8px;">Processed so far: ${gbText} / ${costText} (running estimate - not the final cost)</p>
-      ${progressHtml}`;
+      ${progressHtml}
+      ${previewHtml}`;
   }
 
   function csvCell(v) {
@@ -879,7 +890,7 @@
     downloadBlob('model-registry-compare-disagreements.csv', rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
   };
 
-  function renderPairDetail(p, column, idx) {
+  function renderPairDetail(p, column, idx, partial) {
     const hist = p.histogram || {};
     const histRows = Object.entries(hist).map(([label, count]) => `
       <tr><td>${escapeHtml(label)}</td><td>${count.toLocaleString()}</td></tr>`).join('');
@@ -930,21 +941,28 @@
         <div id="mlib-map-status-${idx}" style="margin-top:6px;"></div>
         <div id="mlib-map-canvas-${idx}" style="display:none; height:320px; margin-top:8px; border-radius:6px;"></div>
       </div>` : '';
-    return `
-      <details style="margin:10px 0;">
-        <summary style="cursor:pointer; font-size:0.82rem; color:var(--muted);"><code>${escapeHtml(p.tag_a)}</code> vs <code>${escapeHtml(p.tag_b)}</code> &middot; diff breakdown &amp; disagreeing segments</summary>
-        <table class="model-lib-pair-table" style="font-size:0.82rem; margin-top:8px;">
-          <thead><tr><th>Abs diff (${escapeHtml(column)})</th><th>Segments</th></tr></thead>
-          <tbody>${histRows}</tbody>
-        </table>
-        ${sample.length ? `
+    // While partial (the aggregate finished, the separate sample query
+    // hasn't yet), an empty sample means "not fetched yet", not "zero
+    // disagreements" - a loading note instead of the (wrong) "No
+    // disagreements" message.
+    const sampleBlockHtml = sample.length ? `
           <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:10px 0 4px;">First ${sample.length.toLocaleString()} disagreeing segment${sample.length === 1 ? '' : 's'} of ${disagreeCount.toLocaleString()} total</p>
           <div style="max-height:220px; overflow-y:auto;">
             <table class="model-lib-pair-table" style="font-size:0.78rem;">
               <thead><tr><th>Segment</th><th>Street</th><th>A</th><th>B</th><th>Abs diff</th></tr></thead>
               <tbody>${sampleRows}</tbody>
             </table>
-          </div>` : '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No disagreements.</p>'}
+          </div>` : partial
+        ? '<div class="progress-indeterminate" style="margin-top:8px;"></div><p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 0;">Fetching a worst-first sample of disagreeing segments&hellip;</p>'
+        : '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No disagreements.</p>';
+    return `
+      <details style="margin:10px 0;"${partial ? ' open' : ''}>
+        <summary style="cursor:pointer; font-size:0.82rem; color:var(--muted);"><code>${escapeHtml(p.tag_a)}</code> vs <code>${escapeHtml(p.tag_b)}</code> &middot; diff breakdown &amp; disagreeing segments</summary>
+        <table class="model-lib-pair-table" style="font-size:0.82rem; margin-top:8px;">
+          <thead><tr><th>Abs diff (${escapeHtml(column)})</th><th>Segments</th></tr></thead>
+          <tbody>${histRows}</tbody>
+        </table>
+        ${sampleBlockHtml}
         ${mapControls}
       </details>`;
   }

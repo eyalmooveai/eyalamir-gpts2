@@ -364,26 +364,34 @@
           renderReportResults(status);
           return;
         }
+        // "Break it into parts, show each result" (explicit) - the
+        // aggregate half of this pair (summary + histogram) typically
+        // lands well before the separate sample query does; render it
+        // the moment it's here instead of waiting for status 'done'.
+        if ((status.pairs || []).length) {
+          renderReportResults(status, { partial: true });
+        }
         const { gbText, costText } = gbCostText(status.gb || 0, status.cost_usd || 0);
         const elapsedS = reportRunStartedAt ? Math.round((Date.now() - reportRunStartedAt) / 1000) : null;
         const elapsedNote = elapsedS != null ? ` · running ${elapsedS}s` : '';
         const cachedNote = status.current_pair_cached ? ' · <span class="badge ok" style="display:inline-block;">cached - no new query</span>' : '';
+        const stageNote = status.current_pair_stage === 'summary' ? ' · computing summary/histogram'
+          : status.current_pair_stage === 'sample' ? ' · fetching worst-first sample' : '';
         const pct = status.current_pair_progress;
         // total_bytes_processed (above) becomes known almost immediately
         // and then sits FIXED for the job's whole lifetime - which read as
         // "frozen" on a real nationwide comparison that ran over a minute.
         // current_pair_progress (from the running job's own query plan
         // stage completion - see model_library.job_progress_fraction) is
-        // what actually advances; it's often None for the opaque CALL
-        // this procedure runs (its real work may happen in child jobs
-        // this app never sees), in which case the elapsed clock above is
-        // the honest signal that this is still working, not stuck.
+        // what actually advances; it's sometimes None early in a stage,
+        // in which case the elapsed clock above is the honest signal that
+        // this is still working, not stuck.
         const progressHtml = (pct != null)
           ? `<div style="background:var(--border); border-radius:4px; height:8px; overflow:hidden; margin-top:6px;"><div style="background:var(--accent, #3b82f6); height:100%; width:${Math.round(pct * 100)}%; transition:width 0.3s;"></div></div>
              <p style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${Math.round(pct * 100)}% of this pair's current stage</p>`
           : '<div class="progress-indeterminate" style="margin-top:6px;"></div>';
         statusEl.innerHTML =
-          `<p style="font-size:0.78rem; color:var(--muted); margin:0;">${escapeHtml(status.current_pair_label || 'Running…')}${elapsedNote}${cachedNote} · processed so far: ${gbText} / ${costText}</p>` +
+          `<p style="font-size:0.78rem; color:var(--muted); margin:0;">${escapeHtml(status.current_pair_label || 'Running…')}${stageNote}${elapsedNote}${cachedNote} · processed so far: ${gbText} / ${costText}</p>` +
           progressHtml;
         setTimeout(() => pollReportStatus(jobId), 1200);
       })
@@ -392,7 +400,8 @@
       });
   }
 
-  function renderReportResults(data) {
+  function renderReportResults(data, opts) {
+    const partial = !!(opts && opts.partial);
     const pair = (data.pairs || [])[0];
     const bodyEl = document.getElementById('cmp-report-body');
     if (!pair) { bodyEl.innerHTML = '<p class="hint">No result.</p>'; return; }
@@ -400,6 +409,9 @@
     // Mutate, don't replace - reportState.keyA/keyB were already stashed
     // by cmpRunCompare() before this fetch even started, and the
     // server-side filter (below) needs them to re-query this exact pair.
+    // Re-rendering mid-run (partial=true) would otherwise reset any
+    // in-progress sort/filter on every ~1.2s poll tick - acceptable here
+    // since the underlying data is genuinely still arriving.
     reportState.pair = pair;
     reportState.column = data.column;
     reportState.gb = data.gb || 0;
@@ -432,20 +444,15 @@
         <option value="1">Dir 1</option>
       </select>` : '';
 
-    bodyEl.innerHTML = `
-      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
-        <span class="badge ok" style="display:inline-block;">Actual cost: ${gbText} / ${costText}</span>
-        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Segments: ${(pair.total_segments || 0).toLocaleString()}</span>
-        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Agree: ${agreePct}</span>
-        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Disagree: ${disagreeCount.toLocaleString()}</span>
-        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Avg |diff|: ${pair.avg_abs_diff != null ? pair.avg_abs_diff : 'n/a'}</span>
-      </div>
-
-      <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Distribution of |diff| (${escapeHtml(data.column)})</p>
-      <table class="model-lib-pair-table" style="font-size:0.82rem; margin-bottom:16px;">
-        <tbody>${histRows}</tbody>
-      </table>
-
+    // While partial (the aggregate finished, the separate sample query
+    // hasn't yet), an empty sample means "not fetched yet", not "zero
+    // disagreements" - show a loading note instead of the filter/table
+    // shell, which would otherwise read as a (wrong) empty result.
+    const sampleSectionHtml = (partial && sampleCount === 0) ? `
+      <p style="font-weight:600; margin:0 0 6px; font-size:0.85rem;">Sampled disagreements</p>
+      <div class="progress-indeterminate"></div>
+      <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 0;">Fetching a worst-first sample of disagreeing segments&hellip;</p>
+    ` : `
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px;">
         <p style="font-weight:600; margin:0; font-size:0.85rem; flex:1 1 auto;">
           Sampled disagreements (<span id="rpt-shown-count">0</span> shown<span id="rpt-source-note"></span>)
@@ -485,12 +492,32 @@
         </table>
       </div>
       <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:6px 0 0;">Click a column header to sort. Search/min/max/direction narrow whichever rows are currently loaded above (the captured sample, or a server-side result after "Run with current filters") - they don't re-query by themselves.</p>
+    `;
+
+    bodyEl.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+        <span class="badge ok" style="display:inline-block;">Actual cost: ${gbText} / ${costText}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Segments: ${(pair.total_segments || 0).toLocaleString()}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Agree: ${agreePct}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Disagree: ${disagreeCount.toLocaleString()}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Avg |diff|: ${pair.avg_abs_diff != null ? pair.avg_abs_diff : 'n/a'}</span>
+      </div>
+
+      <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Distribution of |diff| (${escapeHtml(data.column)})</p>
+      <table class="model-lib-pair-table" style="font-size:0.82rem; margin-bottom:16px;">
+        <tbody>${histRows}</tbody>
+      </table>
+
+      ${sampleSectionHtml}
       <div style="margin-top:10px;">
         <button type="button" class="btn-secondary" onclick="exportReportJson()">Download full report (JSON)</button>
         <button type="button" class="btn-secondary" onclick="exportReportCsv()">Download disagreements (CSV, filtered/sorted)</button>
       </div>
     `;
-    renderSampleTable();
+    // The loading-placeholder branch above doesn't render #rpt-table-head/
+    // body/rpt-shown-count/rpt-source-note at all - nothing to populate
+    // yet while the sample query is still in flight.
+    if (!(partial && sampleCount === 0)) renderSampleTable();
   }
 
   window.reportFilterChanged = function () { renderSampleTable(); };

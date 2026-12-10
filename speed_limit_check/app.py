@@ -696,6 +696,7 @@ def _new_compare_job() -> str:
             "current_pair_bytes_processed": 0,
             "current_pair_progress": None,  # 0-1 fraction from the running job's own query plan, or None
             "current_pair_cached": False,
+            "current_pair_stage": None,  # "summary" or "sample" - which of the two queries is currently running
             "bytes_so_far": 0,  # sum of COMPLETED pairs' bytes_billed only
             "pairs": [],  # completed pairs' to_json(), in order
         }
@@ -735,24 +736,54 @@ def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare
         if event == "start":
             _update_compare_job(job_id, pairs_total=kw["pairs_total"])
         elif event == "pair_started":
+            # Dates, not the tag name - "avgspeed_only vs avgspeed_only"
+            # (comparing two periods of the SAME tag, this feature's own
+            # original cross-period use case) read as meaningless while
+            # watching a long nationwide run; the two periods being
+            # compared are the useful signal here, and the tag is already
+            # shown in this report's own title above the progress bar.
+            period_a = f'{kw["year_a"]}-{kw["month_a"]:02d}'
+            period_b = f'{kw["year_b"]}-{kw["month_b"]:02d}'
             _update_compare_job(
-                job_id, current_pair_label=f'{kw["tag_a"]} vs {kw["tag_b"]}',
+                job_id, current_pair_label=f'{period_a} vs {period_b}',
                 current_pair_bytes_processed=0, current_pair_progress=None, current_pair_cached=False,
+                current_pair_stage=None,
             )
         elif event == "bytes_update":
             _update_compare_job(
                 job_id, current_pair_bytes_processed=kw["bytes_processed"], current_pair_progress=kw.get("progress"),
+                current_pair_stage=kw.get("stage"),
             )
         elif event == "pair_cached":
             _update_compare_job(job_id, current_pair_cached=True)
+        elif event == "pair_partial":
+            # The aggregate half of this pair (summary + histogram, no
+            # sample yet) - "break it into parts, show each result"
+            # (explicit): written into the SAME slot "pair_done" will
+            # later overwrite, so a client polling mid-run already sees a
+            # real (if incomplete) report instead of nothing.
+            with COMPARE_JOBS_LOCK:
+                job = COMPARE_JOBS.get(job_id)
+                if job is not None:
+                    idx = kw["index"]
+                    pair_json = kw["pair"].to_json()
+                    if idx < len(job["pairs"]):
+                        job["pairs"][idx] = pair_json
+                    else:
+                        job["pairs"].append(pair_json)
         elif event == "pair_done":
             with COMPARE_JOBS_LOCK:
                 job = COMPARE_JOBS.get(job_id)
                 if job is not None:
                     pair = kw["pair"]
-                    job["pairs"].append(pair.to_json())
+                    idx = kw["index"]
+                    pair_json = pair.to_json()
+                    if idx < len(job["pairs"]):
+                        job["pairs"][idx] = pair_json
+                    else:
+                        job["pairs"].append(pair_json)
                     job["bytes_so_far"] = job.get("bytes_so_far", 0) + pair.bytes_billed
-                    job["pairs_done"] = kw["index"] + 1
+                    job["pairs_done"] = idx + 1
                     job["current_pair_bytes_processed"] = 0
 
     try:
@@ -1833,9 +1864,13 @@ def models_compare():
     a raw table name from the client - see ModelEntry.key's docstring) -
     re-resolved via _resolve_models_by_keys before building any SQL, so a
     stale/forged key just fails the lookup rather than reaching
-    BigQuery. No pre-flight cost estimate/confirmation here -
-    calc.model_registry_compare_models can't be cost-estimated before
-    running (see model_library.py's module docstring).
+    BigQuery. No pre-flight cost estimate/confirmation here - a policy
+    kept even after model_library.compare_models() stopped calling the
+    opaque calc.model_registry_compare_models CALL (which genuinely
+    couldn't be cost-estimated) in favor of two plain queries it builds
+    itself (which could be, but aren't gated here - see that module's own
+    docstring for the follow-up that made this change and why the policy
+    itself wasn't revisited).
 
     Used to also require a single top-level `state`/`year_num`/
     `month_num` alongside `keys`, re-resolving every key against ONE
@@ -1922,6 +1957,7 @@ def models_compare_status(job_id):
         "current_pair_label": job.get("current_pair_label"),
         "current_pair_progress": job.get("current_pair_progress"),
         "current_pair_cached": job.get("current_pair_cached", False),
+        "current_pair_stage": job.get("current_pair_stage"),
         "gb": gb, "cost_usd": cost_usd,
         "pairs": job.get("pairs", []),
     })

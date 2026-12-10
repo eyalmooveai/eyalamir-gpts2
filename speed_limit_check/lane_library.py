@@ -254,8 +254,14 @@ def _lookup_lanes_sample_metadata(project: str, state: str, segment_ids: list[st
     """street_name/functional_class/centroid lat-lon for a BOUNDED set of
     segment ids (the sampled disagreements only) - looked up from
     maps.road_segments_<state>, since lanes_features_<ST> itself carries
-    neither (see module docstring). Mirrors
-    model_library._lookup_sample_metadata's own shape."""
+    neither (see module docstring). Same shape
+    model_library._pair_sample_sql's own join-in-the-metadata-directly
+    approach uses, just as a standalone lookup rather than columns
+    selected alongside the join itself - lanes' own compare path still
+    streams every joined row in Python (see _collect_lanes_pair_result
+    below), unlike speed limits' now-SQL-side aggregate, since lanes'
+    tables are small enough (hundreds of thousands of rows, not tens of
+    millions) that this hasn't been the reported bottleneck."""
     if not segment_ids:
         return {}, 0
     client = bigquery.Client(project=project)
@@ -276,9 +282,11 @@ def _lookup_lanes_sample_metadata(project: str, state: str, segment_ids: list[st
 
 def _collect_lanes_pair_result(job: bigquery.QueryJob, project: str, entry_a: ModelEntry, entry_b: ModelEntry) -> PairResult:
     """Streams the join job's RowIterator, keeping only running totals -
-    same "aggregate, don't materialize" principle
-    model_library._collect_compare_pair_result already applies. Each row
-    is one (here_segment_id, direction) - a segment can disagree in one
+    "aggregate, don't materialize" over Python rather than SQL-side (see
+    _lookup_lanes_sample_metadata's own docstring on why this is fine for
+    lanes' much smaller tables, unlike speed limits' model_library.py,
+    which moved this same aggregation into SQL itself). Each row is one
+    (here_segment_id, direction) - a segment can disagree in one
     direction but not the other, so the same segment_id can legitimately
     appear twice in the sample below; `direction` is carried through so
     that reads as two distinct, real observations, not a duplicate."""
@@ -396,7 +404,11 @@ def compare_lanes_pairs(
     client = bigquery.Client(project=project)
     for idx, (i, j) in enumerate(pair_indices):
         entry_a, entry_b = entries[i], entries[j]
-        on_event("pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag)
+        on_event(
+            "pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag,
+            year_a=entry_a.year_num, month_a=entry_a.month_num,
+            year_b=entry_b.year_num, month_b=entry_b.month_num,
+        )
         try:
             cached = _cached_lanes_pair_result(project, column, entry_a, entry_b)
             if cached is not None:

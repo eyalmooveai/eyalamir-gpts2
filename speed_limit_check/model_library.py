@@ -102,6 +102,43 @@ pass over the data:
    checker (JOBS) and the Quality page's own aggregate query
    (QUALITY_JOBS), rather than holding the request open for however long
    up to 3 sequential BigQuery CALLs take.
+
+Follow-up, real complaint: "this should be a quick job" (a nationwide
+pair was taking over a minute with no visible progress). Everything
+above this paragraph describes the ORIGINAL design (the CALL +
+Python-side streaming aggregate) for historical context - compare_models()
+no longer calls calc.model_registry_compare_models at all. Investigated
+by reading the procedure's own live DDL
+(calc.INFORMATION_SCHEMA.ROUTINES, not assumed): its real work, inside
+calc.model_registry_relate_columns, is exactly
+`SELECT a.here_segment_id, a.col value_a, b.col value_b, r.col value_relate
+FROM A JOIN B USING (here_segment_id) JOIN RELATE USING (here_segment_id)` -
+for a pairwise compare the "relate" table is just B again (point 1
+above), so that's a plain two-table join plus a wholly wasted THIRD
+self-join of B, whose only output (value_relate) this app has always
+discarded. That inefficiency turned out to be the smaller problem,
+though - the bigger one was architectural: streaming tens of millions of
+individual result rows back to Python to tally agree_count/histogram
+there is far slower than letting BigQuery compute that same aggregate
+server-side. `_pair_aggregate_sql`/`_pair_sample_sql` (below) replace the
+CALL with two plain queries THIS module builds and controls: a single
+flat-row COUNT/COUNTIF/AVG aggregate (summary + histogram, no per-segment
+data ever leaves BigQuery) and a separate capped `ORDER BY abs_diff DESC
+LIMIT` sample (same shape fetch_pair_disagreement_map already uses,
+enriched with street_name/functional_class/lat-lon via the same join
+rather than `_lookup_sample_metadata()`'s now-removed second lookup
+query). Both are small, fast single-row-or-capped results regardless of
+how many segments the source tables have - the "streamed aggregate over
+tens of millions of rows" problem point 2 above describes no longer
+exists. `compare_models()` now fires a new `on_event("pair_partial", ...)`
+the moment the (typically much faster) aggregate finishes, well before
+the separate sample query does - "break it into parts, show each result"
+(explicit) - so a caller can render the summary/histogram immediately
+instead of waiting for the whole pair. `job_progress_fraction()` (real
+query-plan stage progress) and the per-pair result cache (keyed by both
+tables' own `modified` timestamp) were ALSO added as part of this same
+follow-up, for the same "feels frozen"/"should be quick" complaint - see
+their own docstrings.
 """
 from __future__ import annotations
 
@@ -623,131 +660,125 @@ class ModelComparisonResult:
     bq_error: Optional[str] = None
 
 
-def _submit_compare_pair_job(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> bigquery.QueryJob:
-    """Submits (does NOT wait for) the calc.model_registry_compare_models
-    CALL for one pair - B's identifiers doubled into the required third
-    "relate" slot (ignoring value_relate in the response), per the
-    module docstring. Returns the QueryJob immediately so a caller can
-    poll its in-progress total_bytes_processed before it's done (see
-    compare_models())."""
-    params = [
-        bigquery.ScalarQueryParameter("p_tag_a", "STRING", entry_a.tag),
-        bigquery.ScalarQueryParameter("p_state_a", "STRING", entry_a.state),
-        bigquery.ScalarQueryParameter("p_year_a", "INT64", entry_a.year_num),
-        bigquery.ScalarQueryParameter("p_month_a", "INT64", entry_a.month_num),
-        bigquery.ScalarQueryParameter("p_column_a", "STRING", column),
-        bigquery.ScalarQueryParameter("p_use_details_a", "BOOL", True),
-        bigquery.ScalarQueryParameter("p_tag_b", "STRING", entry_b.tag),
-        bigquery.ScalarQueryParameter("p_state_b", "STRING", entry_b.state),
-        bigquery.ScalarQueryParameter("p_year_b", "INT64", entry_b.year_num),
-        bigquery.ScalarQueryParameter("p_month_b", "INT64", entry_b.month_num),
-        bigquery.ScalarQueryParameter("p_column_b", "STRING", column),
-        bigquery.ScalarQueryParameter("p_use_details_b", "BOOL", True),
-        bigquery.ScalarQueryParameter("p_relate_tag", "STRING", entry_b.tag),
-        bigquery.ScalarQueryParameter("p_relate_state", "STRING", entry_b.state),
-        bigquery.ScalarQueryParameter("p_relate_year", "INT64", entry_b.year_num),
-        bigquery.ScalarQueryParameter("p_relate_month", "INT64", entry_b.month_num),
-        bigquery.ScalarQueryParameter("p_relate_column", "STRING", column),
-        bigquery.ScalarQueryParameter("p_use_details_relate", "BOOL", True),
-    ]
-    sql = """CALL calc.model_registry_compare_models(
-        @p_tag_a, @p_state_a, @p_year_a, @p_month_a, @p_column_a, @p_use_details_a,
-        @p_tag_b, @p_state_b, @p_year_b, @p_month_b, @p_column_b, @p_use_details_b,
-        @p_relate_tag, @p_relate_state, @p_relate_year, @p_relate_month, @p_relate_column, @p_use_details_relate)"""
+# Replaces the former calc.model_registry_compare_models CALL entirely -
+# confirmed live via calc.INFORMATION_SCHEMA.ROUTINES's own DDL (fetched
+# read-only, not assumed) that the procedure's real work is:
+#   SELECT a.here_segment_id, a.col AS value_a, b.col AS value_b, r.col AS value_relate
+#   FROM A JOIN B USING (here_segment_id) JOIN RELATE USING (here_segment_id)
+# - a plain two-table join plus a THIRD join against a "relate" table
+# this app has always discarded (value_relate is never read - see the
+# module docstring) - for a pairwise compare the relate slot is just B
+# again, so that third join is a pure, wasted self-join of B with zero
+# benefit. The bigger cost, though, wasn't the extra join - it was that
+# _collect_compare_pair_result (removed below) streamed every one of a
+# nationwide pair's tens of millions of result rows back to Python one at
+# a time just to tally agree_count/histogram, which is far slower than
+# letting BigQuery compute that same aggregate server-side. Dropping both:
+# _pair_aggregate_sql below is a single flat COUNT/COUNTIF/AVG row (no
+# per-segment data leaves BigQuery at all) and _pair_sample_sql is a
+# small ORDER BY ... LIMIT query (same shape fetch_pair_disagreement_map
+# already uses) - both now genuinely small/fast regardless of how many
+# segments the two tables have, and both are real, dry-run-estimable
+# SQL this module builds itself (same confirmed-live reasoning as
+# fetch_pair_disagreement_map's own section comment, below).
+
+def _pair_aggregate_sql(project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str) -> str:
+    """One output row: total_segments/agree_count/avg_abs_diff plus one
+    COUNTIF per _DIFF_BUCKET_LABELS bucket - computed entirely server-side
+    so this finishes fast no matter how large the join is. Mirrors
+    _collect_compare_pair_result's old Python semantics exactly: a row
+    with either value NULL still counts toward total_segments (so it
+    reads as a disagreement, never silently dropped) but is excluded from
+    agree_count/avg_abs_diff/the histogram - AVG() and COUNTIF() both
+    already ignore NULL/false the same way the old Python loop's own
+    `if va is None or vb is None: continue` did."""
+    col_a = f"ROUND(a.{column})" if column in _NEEDS_ROUNDING else f"a.{column}"
+    col_b = f"ROUND(b.{column})" if column in _NEEDS_ROUNDING else f"b.{column}"
+    ds_a, tbl_a = entry_a.archived_details_table.split(".", 1)
+    ds_b, tbl_b = entry_b.archived_details_table.split(".", 1)
+    both_present = "value_a IS NOT NULL AND value_b IS NOT NULL"
+    return f"""
+        SELECT
+          COUNT(*) AS total_segments,
+          COUNTIF({both_present} AND value_a = value_b) AS agree_count,
+          AVG(CASE WHEN {both_present} THEN ABS(value_a - value_b) END) AS avg_abs_diff,
+          COUNTIF({both_present} AND ABS(value_a - value_b) = 0) AS bucket_exact,
+          COUNTIF({both_present} AND ABS(value_a - value_b) > 0 AND ABS(value_a - value_b) <= 1) AS bucket_0_1,
+          COUNTIF({both_present} AND ABS(value_a - value_b) > 1 AND ABS(value_a - value_b) <= 2) AS bucket_1_2,
+          COUNTIF({both_present} AND ABS(value_a - value_b) > 2 AND ABS(value_a - value_b) <= 5) AS bucket_2_5,
+          COUNTIF({both_present} AND ABS(value_a - value_b) > 5 AND ABS(value_a - value_b) <= 10) AS bucket_5_10,
+          COUNTIF({both_present} AND ABS(value_a - value_b) > 10) AS bucket_10p
+        FROM (
+          SELECT {col_a} AS value_a, {col_b} AS value_b
+          FROM `{project}.{ds_a}.{tbl_a}` AS a
+          JOIN `{project}.{ds_b}.{tbl_b}` AS b USING (here_segment_id)
+        ) t
+    """
+
+
+def _pair_sample_sql(project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str, limit: int) -> tuple[str, list]:
+    """A capped, worst-first (ORDER BY abs_diff DESC) sample of disagreeing
+    segments - same shape fetch_pair_disagreement_map already uses, and
+    an upgrade over the old design's effectively-arbitrary "first N
+    encountered while streaming" sample. Joins entry_a's own table for
+    street_name/functional_class/a centroid lat-lon directly in this one
+    query - the old design needed a SECOND lookup query for this
+    (_lookup_sample_metadata, removed) only because the compare
+    procedure's own result had nothing but here_segment_id/value_a/
+    value_b/value_relate; a query we build ourselves can just select
+    those columns in the first place."""
+    col_a = f"ROUND(a.{column})" if column in _NEEDS_ROUNDING else f"a.{column}"
+    col_b = f"ROUND(b.{column})" if column in _NEEDS_ROUNDING else f"b.{column}"
+    ds_a, tbl_a = entry_a.archived_details_table.split(".", 1)
+    ds_b, tbl_b = entry_b.archived_details_table.split(".", 1)
+    sql = f"""
+        SELECT
+          a.here_segment_id AS segment_id, {col_a} AS value_a, {col_b} AS value_b,
+          a.street_name AS street_name, a.functional_class AS functional_class,
+          ST_Y(ST_CENTROID(a.geom)) AS lat, ST_X(ST_CENTROID(a.geom)) AS lon
+        FROM `{project}.{ds_a}.{tbl_a}` AS a
+        JOIN `{project}.{ds_b}.{tbl_b}` AS b USING (here_segment_id)
+        WHERE {col_a} IS NOT NULL AND {col_b} IS NOT NULL AND {col_a} != {col_b}
+        ORDER BY ABS({col_a} - {col_b}) DESC
+        LIMIT @p_limit
+    """
+    return sql, [bigquery.ScalarQueryParameter("p_limit", "INT64", limit)]
+
+
+def _submit_pair_aggregate_job(project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str) -> bigquery.QueryJob:
+    client = bigquery.Client(project=project)
+    return client.query(_pair_aggregate_sql(project, entry_a, entry_b, column))
+
+
+def _submit_pair_sample_job(project: str, entry_a: ModelEntry, entry_b: ModelEntry, column: str, limit: int = _SAMPLE_CAP) -> bigquery.QueryJob:
+    sql, params = _pair_sample_sql(project, entry_a, entry_b, column, limit)
     client = bigquery.Client(project=project)
     return client.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params))
 
 
-def _lookup_sample_metadata(project: str, table_ref: str, segment_ids: list[str]) -> tuple[dict, int]:
-    """street_name/functional_class/centroid lat-lon for a BOUNDED set of
-    segment ids (the sampled disagreements only - at most _SAMPLE_CAP,
-    never the full per-pair result) - looked up from entry_a's own
-    archived_details_table, since the compare procedure's own result row
-    only ever has here_segment_id/value_a/value_b/value_relate (see the
-    module docstring). Returns ({segment_id: Row}, bytes_billed) - the
-    bytes get folded into the pair's own bytes_billed total, same as any
-    other real query this feature runs."""
-    if not segment_ids:
-        return {}, 0
-    dataset_id, table_id = table_ref.split(".", 1)
-    client = bigquery.Client(project=project)
-    job = client.query(
-        f"""
-        SELECT here_segment_id, street_name, functional_class,
-               ST_Y(ST_CENTROID(geom)) AS lat, ST_X(ST_CENTROID(geom)) AS lon
-        FROM `{project}.{dataset_id}.{table_id}`
-        WHERE here_segment_id IN UNNEST(@p_ids)
-        """,
-        job_config=bigquery.QueryJobConfig(query_parameters=[
-            bigquery.ArrayQueryParameter("p_ids", "STRING", segment_ids),
-        ]),
-    )
-    rows = list(job.result())
-    return {r.here_segment_id: r for r in rows}, (job.total_bytes_billed or 0)
+def _collect_pair_aggregate(job: bigquery.QueryJob) -> dict:
+    row = next(iter(job.result()))
+    histogram = {
+        "exact match": row.bucket_exact or 0, "0-1": row.bucket_0_1 or 0, "1-2": row.bucket_1_2 or 0,
+        "2-5": row.bucket_2_5 or 0, "5-10": row.bucket_5_10 or 0, "10+": row.bucket_10p or 0,
+    }
+    return {
+        "total_segments": row.total_segments or 0, "agree_count": row.agree_count or 0,
+        "avg_abs_diff": round(row.avg_abs_diff, 2) if row.avg_abs_diff is not None else None,
+        "histogram": histogram,
+    }
 
 
-def _collect_compare_pair_result(
-    job: bigquery.QueryJob, project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry,
-) -> PairResult:
-    """Streams an already-submitted (and finished) compare job's
-    RowIterator, keeping only running totals - never the full per-segment
-    result set. Builds the abs-diff histogram and a capped disagreement
-    sample in the same pass (see module docstring), then does one small
-    extra lookup to enrich that sample."""
-    needs_round = column in _NEEDS_ROUNDING
-    total = 0
-    agree = 0
-    diff_sum = 0.0
-    diff_count = 0
-    histogram = {label: 0 for label in _DIFF_BUCKET_LABELS}
-    disagreements: list[tuple[str, float, float]] = []
-
-    for row in job.result():
-        total += 1
-        va, vb = row.value_a, row.value_b
-        if va is None or vb is None:
-            continue
-        if needs_round:
-            va, vb = round(va), round(vb)
-        d = abs(va - vb)
-        if va == vb:
-            agree += 1
-        elif len(disagreements) < _SAMPLE_CAP:
-            disagreements.append((row.here_segment_id, va, vb))
-        diff_sum += d
-        diff_count += 1
-        histogram[_diff_bucket(d)] += 1
-
-    avg_abs_diff = round(diff_sum / diff_count, 2) if diff_count else None
-    meta, meta_bytes_billed = _lookup_sample_metadata(
-        project, entry_a.archived_details_table, [seg_id for seg_id, _, _ in disagreements],
-    )
-    sample = []
-    for seg_id, va, vb in disagreements:
-        m = meta.get(seg_id)
-        sample.append({
-            "segment_id": seg_id, "value_a": va, "value_b": vb, "abs_diff": round(abs(va - vb), 3),
-            "street_name": m.street_name if m else None,
-            "functional_class": m.functional_class if m else None,
-            "lat": m.lat if m else None, "lon": m.lon if m else None,
-        })
-
-    return PairResult(
-        tag_a=entry_a.tag, tag_b=entry_b.tag, total_segments=total, agree_count=agree,
-        avg_abs_diff=avg_abs_diff, bytes_billed=(job.total_bytes_billed or 0) + meta_bytes_billed,
-        histogram=histogram, sample=sample, key_a=entry_a.key, key_b=entry_b.key,
-    )
-
-
-def _call_compare_pair(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> PairResult:
-    """Synchronous one-shot submit+wait+collect - kept for anything that
-    doesn't need live in-progress byte-count updates (e.g. a unit test).
-    compare_models() below calls _submit_compare_pair_job/
-    _collect_compare_pair_result directly instead, polling the job in
-    between so it can report live progress."""
-    job = _submit_compare_pair_job(project, column, entry_a, entry_b)
-    job.result()
-    return _collect_compare_pair_result(job, project, column, entry_a, entry_b)
+def _collect_pair_sample(job: bigquery.QueryJob) -> list:
+    # value_a/value_b already came back pre-rounded from SQL when the
+    # column needs it (_NEEDS_ROUNDING) - no separate Python-side rounding
+    # step needed the way the old per-row Python loop had.
+    return [{
+        "segment_id": r.segment_id, "value_a": r.value_a, "value_b": r.value_b,
+        "abs_diff": round(abs(r.value_a - r.value_b), 3),
+        "street_name": r.street_name, "functional_class": r.functional_class,
+        "lat": r.lat, "lon": r.lon,
+    } for r in job.result()]
 
 
 def job_progress_fraction(job: bigquery.QueryJob) -> Optional[float]:
@@ -827,10 +858,18 @@ def compare_models(
     project: str, column: str, entries: list[ModelEntry],
     log=lambda msg: None, on_event=lambda event, **kw: None,
 ) -> ModelComparisonResult:
-    """Runs one calc.model_registry_compare_models CALL per pair among
-    2-3 selected models - no pre-flight cost estimate/confirmation (see
-    the module docstring for why that isn't possible here), just the
-    real cost of each call, summed and reported once every pair has run.
+    """Runs two plain, self-built queries per pair among 2-3 selected
+    models - an aggregate (summary + histogram, _pair_aggregate_sql) then
+    a capped worst-first sample (_pair_sample_sql) - replacing the former
+    calc.model_registry_compare_models CALL entirely (see the section
+    comment above _pair_aggregate_sql for why: a confirmed-live read of
+    that procedure's own DDL showed its only extra work over a plain join
+    was a wasted third self-join, and the real cost was streaming every
+    result row back to Python - which the aggregate query here no longer
+    does at all). No pre-flight cost estimate/confirmation on either
+    query, matching this feature's own long-standing policy - but unlike
+    the old CALL, both of these COULD be dry-run estimated if that policy
+    is ever revisited, since they're real SQL this module controls.
 
     A pair whose result is already cached (see _cached_pair_result -
     keyed by both tables' own `modified` timestamps, so a re-archive of
@@ -842,16 +881,24 @@ def compare_models(
     `on_event` reports live progress as it happens, so a caller (app.py's
     background job thread, see model_library's module docstring) can
     update a pollable status record instead of blocking a request for
-    however long up to 3 sequential CALLs take:
+    however long up to 3 pairs' worth of queries take:
       - "start" (pairs_total)
-      - "pair_started" (index, tag_a, tag_b)
+      - "pair_started" (index, tag_a, tag_b, year_a, month_a, year_b, month_b)
       - "pair_cached" (index) - this pair's result came from cache, no
         BigQuery job ran for it at all
-      - "bytes_update" (index, bytes_processed, progress) - polled from
-        the still-running job's own total_bytes_processed/query plan,
-        repeatedly until done. `progress` is a 0-1 fraction (see
-        job_progress_fraction) or None when it isn't knowable yet.
-      - "pair_done" (index, pair) - a completed PairResult
+      - "bytes_update" (index, bytes_processed, progress, stage) - polled
+        from the still-running job's own total_bytes_processed/query
+        plan, repeatedly until done. `progress` is a 0-1 fraction (see
+        job_progress_fraction) or None when it isn't knowable yet;
+        `stage` is "summary" or "sample", whichever query is currently
+        running.
+      - "pair_partial" (index, pair) - the aggregate query's own result
+        (summary + histogram, sample still empty) - "break it into parts,
+        show each result" (explicit): this fires well before the pair is
+        fully done, since the aggregate is a tiny single-row result
+        regardless of table size and typically finishes long before the
+        (also small, but separate) sample query does.
+      - "pair_done" (index, pair) - the complete PairResult (sample filled in)
       - "done" (gb, cost_usd) - once every pair has run
     """
     missing = [e.label for e in entries if not e.archived_details_table]
@@ -865,22 +912,54 @@ def compare_models(
     total_bytes_billed = 0
     for idx, (i, j) in enumerate(pair_indices):
         entry_a, entry_b = entries[i], entries[j]
-        on_event("pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag)
+        on_event(
+            "pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag,
+            year_a=entry_a.year_num, month_a=entry_a.month_num,
+            year_b=entry_b.year_num, month_b=entry_b.month_num,
+        )
         try:
             cached = _cached_pair_result(project, column, entry_a, entry_b)
             if cached is not None:
                 pair = cached
                 on_event("pair_cached", index=idx)
             else:
-                job = _submit_compare_pair_job(project, column, entry_a, entry_b)
+                bytes_billed = 0
+
+                agg_job = _submit_pair_aggregate_job(project, entry_a, entry_b, column)
                 while True:
-                    job.reload()
-                    progress = job_progress_fraction(job)
-                    on_event("bytes_update", index=idx, bytes_processed=job.total_bytes_processed or 0, progress=progress)
-                    if job.done():
+                    agg_job.reload()
+                    progress = job_progress_fraction(agg_job)
+                    on_event("bytes_update", index=idx, bytes_processed=agg_job.total_bytes_processed or 0, progress=progress, stage="summary")
+                    if agg_job.done():
                         break
                     time.sleep(1.0)
-                pair = _collect_compare_pair_result(job, project, column, entry_a, entry_b)
+                bytes_billed += agg_job.total_bytes_billed or 0
+                agg = _collect_pair_aggregate(agg_job)
+
+                partial_pair = PairResult(
+                    tag_a=entry_a.tag, tag_b=entry_b.tag, total_segments=agg["total_segments"],
+                    agree_count=agg["agree_count"], avg_abs_diff=agg["avg_abs_diff"], bytes_billed=bytes_billed,
+                    histogram=agg["histogram"], sample=[], key_a=entry_a.key, key_b=entry_b.key,
+                )
+                on_event("pair_partial", index=idx, pair=partial_pair)
+
+                sample_job = _submit_pair_sample_job(project, entry_a, entry_b, column)
+                while True:
+                    sample_job.reload()
+                    progress = job_progress_fraction(sample_job)
+                    bytes_so_far = (agg_job.total_bytes_processed or 0) + (sample_job.total_bytes_processed or 0)
+                    on_event("bytes_update", index=idx, bytes_processed=bytes_so_far, progress=progress, stage="sample")
+                    if sample_job.done():
+                        break
+                    time.sleep(1.0)
+                bytes_billed += sample_job.total_bytes_billed or 0
+                sample = _collect_pair_sample(sample_job)
+
+                pair = PairResult(
+                    tag_a=entry_a.tag, tag_b=entry_b.tag, total_segments=agg["total_segments"],
+                    agree_count=agg["agree_count"], avg_abs_diff=agg["avg_abs_diff"], bytes_billed=bytes_billed,
+                    histogram=agg["histogram"], sample=sample, key_a=entry_a.key, key_b=entry_b.key,
+                )
                 _store_cached_pair_result(project, column, entry_a, entry_b, pair)
         except GoogleAPICallError as e:
             log(f"Model comparison failed on {entry_a.tag} vs {entry_b.tag}: {e}")
