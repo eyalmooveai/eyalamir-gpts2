@@ -32,8 +32,15 @@
       <select id="cmp-model-b" disabled><option value="">Pick a state first</option></select>
     </div>
   </div>
-  <button type="button" id="cmp-load-btn" disabled onclick="cmpLoadMap(false)">Load map</button>
+  <button type="button" id="cmp-load-btn" disabled onclick="cmpRunCompare()">Compare</button>
   <p id="cmp-picker-error" class="badge err" style="display:none; margin-top:10px;"></p>
+</div>
+
+<div class="card" id="cmp-report-card" style="display:none;">
+  <span class="eyebrow">Comparison report</span>
+  <h3 style="margin:0 0 4px;" id="cmp-report-title">&nbsp;</h3>
+  <p id="cmp-report-status" style="color:var(--muted); font-size:0.85rem; margin:0 0 10px;"></p>
+  <div id="cmp-report-body"></div>
 </div>
 
 <div class="card" id="cmp-map-card" style="display:none;">
@@ -248,6 +255,288 @@
     return { gbText, costText };
   }
 
+  function csvCell(v) {
+    const s = String(v == null ? '' : v);
+    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function downloadBlob(filename, content, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // --- full comparison report (histogram, sortable/filterable sample,
+  // exports) - the aggregate /models/compare job-based report the
+  // sidebar's inline modal already shows; this page previously only
+  // ever rendered the filtered-differences MAP below, never this. ---
+
+  const SAMPLE_COLUMNS = [
+    { key: 'segment_id', label: 'Segment' },
+    { key: 'direction', label: 'Dir', lanesOnly: true },
+    { key: 'street_name', label: 'Street' },
+    { key: 'functional_class', label: 'FC' },
+    { key: 'value_a', label: 'A' },
+    { key: 'value_b', label: 'B' },
+    { key: 'abs_diff', label: '|diff|' },
+  ];
+
+  let reportState = { pair: null, column: null, gb: 0, cost_usd: 0, sort: { key: 'abs_diff', dir: 'desc' } };
+
+  function startComparisonReport(keyA, keyB, column) {
+    const reportCard = document.getElementById('cmp-report-card');
+    const statusEl = document.getElementById('cmp-report-status');
+    const bodyEl = document.getElementById('cmp-report-body');
+    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
+    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
+    reportCard.style.display = 'block';
+    document.getElementById('cmp-report-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    statusEl.innerHTML = '<div class="progress-indeterminate"></div>';
+    bodyEl.innerHTML = '';
+
+    fetch('/models/compare', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys: [keyA, keyB], column, model_type: modelType }),
+    })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          statusEl.textContent = '';
+          bodyEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          return;
+        }
+        pollReportStatus(data.job_id);
+      })
+      .catch(err => {
+        statusEl.textContent = '';
+        bodyEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+      });
+  }
+
+  function pollReportStatus(jobId) {
+    fetch(`/models/compare/status/${jobId}`)
+      .then(r => r.json())
+      .then(status => {
+        const statusEl = document.getElementById('cmp-report-status');
+        const bodyEl = document.getElementById('cmp-report-body');
+        if (status.status === 'error') {
+          statusEl.textContent = '';
+          bodyEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(status.error || 'unknown error')}</span>`;
+          return;
+        }
+        if (status.status === 'done') {
+          statusEl.textContent = '';
+          renderReportResults(status);
+          return;
+        }
+        const { gbText, costText } = gbCostText(status.gb || 0, status.cost_usd || 0);
+        statusEl.innerHTML = '<div class="progress-indeterminate"></div>' +
+          `<p style="font-size:0.78rem; color:var(--muted); margin:4px 0 0;">${escapeHtml(status.current_pair_label || 'Running…')} · processed so far: ${gbText} / ${costText}</p>`;
+        setTimeout(() => pollReportStatus(jobId), 1200);
+      })
+      .catch(err => {
+        document.getElementById('cmp-report-status').textContent = 'Could not poll status: ' + err.message;
+      });
+  }
+
+  function renderReportResults(data) {
+    const pair = (data.pairs || [])[0];
+    const bodyEl = document.getElementById('cmp-report-body');
+    if (!pair) { bodyEl.innerHTML = '<p class="hint">No result.</p>'; return; }
+
+    reportState = { pair, column: data.column, gb: data.gb || 0, cost_usd: data.cost_usd || 0, sort: { key: 'abs_diff', dir: 'desc' } };
+
+    const disagreeCount = (pair.total_segments || 0) - (pair.agree_count || 0);
+    const agreePct = pair.agree_pct != null ? (pair.agree_pct * 100).toFixed(1) + '%' : 'n/a';
+    const { gbText, costText } = gbCostText(data.gb || 0, data.cost_usd || 0);
+    const sampleCount = (pair.sample || []).length;
+
+    const histMax = Math.max(1, ...Object.values(pair.histogram || {}));
+    const histRows = Object.entries(pair.histogram || {}).map(([label, count]) => `
+      <tr>
+        <td style="white-space:nowrap;">${escapeHtml(label)}</td>
+        <td style="width:100%;">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <div style="background:var(--accent, #3b82f6); height:10px; border-radius:4px; width:${Math.max(2, (count / histMax) * 100)}%;"></div>
+            <span style="font-size:0.78rem; color:var(--muted);">${count.toLocaleString()}</span>
+          </div>
+        </td>
+      </tr>`).join('');
+
+    const directionFilterHtml = modelType === 'lanes' ? `
+      <select id="rpt-direction" style="width:90px;" onchange="reportFilterChanged()">
+        <option value="">Any dir</option>
+        <option value="0">Dir 0</option>
+        <option value="1">Dir 1</option>
+      </select>` : '';
+
+    bodyEl.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+        <span class="badge ok" style="display:inline-block;">Actual cost: ${gbText} / ${costText}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Segments: ${(pair.total_segments || 0).toLocaleString()}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Agree: ${agreePct}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Disagree: ${disagreeCount.toLocaleString()}</span>
+        <span class="badge" style="display:inline-block; background:var(--card-bg, #fff); border:1px solid var(--border);">Avg |diff|: ${pair.avg_abs_diff != null ? pair.avg_abs_diff : 'n/a'}</span>
+      </div>
+
+      <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Distribution of |diff| (${escapeHtml(data.column)})</p>
+      <table class="model-lib-pair-table" style="font-size:0.82rem; margin-bottom:16px;">
+        <tbody>${histRows}</tbody>
+      </table>
+
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px;">
+        <p style="font-weight:600; margin:0; font-size:0.85rem; flex:1 1 auto;">
+          Sampled disagreements (<span id="rpt-shown-count">0</span> shown, first ${sampleCount.toLocaleString()} of ${disagreeCount.toLocaleString()} total captured)
+        </p>
+        <input type="text" id="rpt-search" placeholder="Search street/segment…" style="width:170px;" oninput="reportFilterChanged()">
+        <input type="number" id="rpt-min-diff" placeholder="min |diff|" step="any" style="width:90px;" oninput="reportFilterChanged()">
+        <input type="number" id="rpt-max-fc" placeholder="max fc" style="width:70px;" oninput="reportFilterChanged()">
+        ${directionFilterHtml}
+        <button type="button" class="btn-secondary" onclick="reportFiltersReset()">Reset</button>
+      </div>
+      <div style="max-height:320px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+        <table class="model-lib-pair-table" style="font-size:0.78rem; margin:0;">
+          <thead><tr id="rpt-table-head"></tr></thead>
+          <tbody id="rpt-table-body"></tbody>
+        </table>
+      </div>
+      <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:6px 0 0;">Click a column header to sort. Filters and sort apply only to the captured sample above, not a new query - re-run Compare for a different column.</p>
+      <div style="margin-top:10px;">
+        <button type="button" class="btn-secondary" onclick="exportReportJson()">Download full report (JSON)</button>
+        <button type="button" class="btn-secondary" onclick="exportReportCsv()">Download disagreements (CSV, filtered/sorted)</button>
+      </div>
+    `;
+    renderSampleTable();
+  }
+
+  window.reportFilterChanged = function () { renderSampleTable(); };
+
+  window.reportSetSort = function (key) {
+    if (reportState.sort.key === key) {
+      reportState.sort.dir = reportState.sort.dir === 'desc' ? 'asc' : 'desc';
+    } else {
+      reportState.sort = { key, dir: 'desc' };
+    }
+    renderSampleTable();
+  };
+
+  window.reportFiltersReset = function () {
+    ['rpt-search', 'rpt-min-diff', 'rpt-max-fc'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+    const dirEl = document.getElementById('rpt-direction');
+    if (dirEl) dirEl.value = '';
+    renderSampleTable();
+  };
+
+  function reportFilteredSortedSample() {
+    const pair = reportState.pair;
+    if (!pair) return [];
+    const q = (document.getElementById('rpt-search')?.value || '').trim().toLowerCase();
+    const minDiffRaw = (document.getElementById('rpt-min-diff')?.value || '').trim();
+    const maxFcRaw = (document.getElementById('rpt-max-fc')?.value || '').trim();
+    const dirRaw = document.getElementById('rpt-direction')?.value;
+    const minDiff = minDiffRaw === '' ? null : Number(minDiffRaw);
+    const maxFc = maxFcRaw === '' ? null : Number(maxFcRaw);
+    const dir = (dirRaw === undefined || dirRaw === '') ? null : Number(dirRaw);
+
+    let rows = (pair.sample || []).filter(r => {
+      if (q && !(`${r.segment_id} ${r.street_name || ''}`.toLowerCase().includes(q))) return false;
+      if (minDiff != null && !(r.abs_diff >= minDiff)) return false;
+      if (maxFc != null && !(r.functional_class != null && r.functional_class <= maxFc)) return false;
+      if (dir != null && r.direction !== dir) return false;
+      return true;
+    });
+
+    const { key, dir: sortDir } = reportState.sort;
+    rows = rows.slice().sort((a, b) => {
+      let av = a[key], bv = b[key];
+      if (av == null) av = sortDir === 'desc' ? -Infinity : Infinity;
+      if (bv == null) bv = sortDir === 'desc' ? -Infinity : Infinity;
+      if (typeof av === 'string' || typeof bv === 'string') {
+        av = String(av); bv = String(bv);
+        return sortDir === 'desc' ? bv.localeCompare(av) : av.localeCompare(bv);
+      }
+      return sortDir === 'desc' ? (bv - av) : (av - bv);
+    });
+    return rows;
+  }
+
+  function renderSampleTable() {
+    const rows = reportFilteredSortedSample();
+    const countEl = document.getElementById('rpt-shown-count');
+    if (countEl) countEl.textContent = rows.length.toLocaleString();
+
+    const cols = SAMPLE_COLUMNS.filter(c => !c.lanesOnly || modelType === 'lanes');
+    const headEl = document.getElementById('rpt-table-head');
+    if (headEl) {
+      headEl.innerHTML = cols.map(c => {
+        const active = reportState.sort.key === c.key;
+        const arrow = active ? (reportState.sort.dir === 'desc' ? ' ↓' : ' ↑') : '';
+        return `<th style="cursor:pointer; user-select:none;" onclick="reportSetSort('${c.key}')">${escapeHtml(c.label)}${arrow}</th>`;
+      }).join('') + '<th>Map</th>';
+    }
+
+    const bodyEl = document.getElementById('rpt-table-body');
+    if (!bodyEl) return;
+    if (!rows.length) {
+      bodyEl.innerHTML = `<tr><td colspan="${cols.length + 1}" style="text-align:center; color:var(--muted);">No rows match these filters.</td></tr>`;
+      return;
+    }
+    bodyEl.innerHTML = rows.map(r => {
+      const svLink = (r.lat != null && r.lon != null)
+        ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${r.lat},${r.lon}" target="_blank" rel="noopener">Street View</a>`
+        : '';
+      const dirCell = modelType === 'lanes' ? `<td>${r.direction != null ? r.direction : ''}</td>` : '';
+      return `<tr>
+        <td>${escapeHtml(r.segment_id)}</td>
+        ${dirCell}
+        <td>${escapeHtml(r.street_name || '')}</td>
+        <td>${r.functional_class ?? ''}</td>
+        <td>${r.value_a}</td>
+        <td>${r.value_b}</td>
+        <td>${r.abs_diff}</td>
+        <td>${svLink}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  window.exportReportJson = function () {
+    if (!reportState.pair) return;
+    const payload = { column: reportState.column, gb: reportState.gb, cost_usd: reportState.cost_usd, pair: reportState.pair };
+    downloadBlob('model-registry-compare.json', JSON.stringify(payload, null, 2), 'application/json');
+  };
+
+  window.exportReportCsv = function () {
+    const rows = reportFilteredSortedSample();
+    const header = modelType === 'lanes'
+      ? ['segment_id', 'direction', 'street_name', 'functional_class', 'value_a', 'value_b', 'abs_diff']
+      : ['segment_id', 'street_name', 'functional_class', 'value_a', 'value_b', 'abs_diff'];
+    const lines = [header.join(',')];
+    rows.forEach(r => lines.push(header.map(h => csvCell(r[h])).join(',')));
+    downloadBlob('model-registry-compare-disagreements.csv', lines.join('\r\n'), 'text/csv');
+  };
+
+  window.cmpRunCompare = function () {
+    const keyA = document.getElementById('cmp-model-a').value;
+    const keyB = document.getElementById('cmp-model-b').value;
+    const column = document.getElementById('cmp-column').value;
+    if (!keyA || !keyB || !column) return;
+
+    startComparisonReport(keyA, keyB, column);
+
+    // Reveal the map card's shell (title + filter panel) right away so
+    // it's ready the moment the report lands - but don't fetch map data
+    // yet; "Update" (already wired to cmpLoadMap) stays the explicit,
+    // cost-aware trigger for the map itself, same as before this change.
+    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
+    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
+    document.getElementById('cmp-map-card').style.display = 'block';
+    document.getElementById('cmp-map-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    document.getElementById('cmp-map-status').textContent = 'Set filters above and click Update to plot differences on a map.';
+  };
+
   window.cmpLoadMap = function (confirmed) {
     const keyA = document.getElementById('cmp-model-a').value;
     const keyB = document.getElementById('cmp-model-b').value;
@@ -376,7 +665,7 @@
                 if ([...colEl.options].some(o => o.value === initialColumn)) {
                   colEl.value = initialColumn;
                   updateLoadButton();
-                  cmpLoadMap(false);
+                  cmpRunCompare();
                 }
               }
             });
