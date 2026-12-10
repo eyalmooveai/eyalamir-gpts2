@@ -1584,6 +1584,54 @@
       a brief yellow flash (`.precision-result-highlight`) once results
       land, so it reads as THE answer rather than one more thing on a
       long page.
+  - **Open bug, under active investigation: "run breaks" - a Quality
+    Checker run where EVERY segment comes back `status: "error"`, fast
+    (hundreds of segments in under two minutes).** Confirmed NOT a data
+    problem (a live query against the real archived table showed correct
+    non-null `state`/geometry for the affected segment ids) and NOT the
+    `StreetViewAuthError`/`NoUsableApiKey` fast-abort path (that raises
+    once for the whole run, not per-segment - see `run_precision_sample`'s
+    own `as_completed` loop) - some OTHER exception is being thrown
+    inside `_process_sampled_segment` for literally every segment, and
+    landing in the generic `except Exception as e:` branch, which stores
+    only `{"status": "error", "note": f"{type(e).__name__}: {e}", ...}` -
+    deliberately NOT a copy of `base_result`, so this stub carries no
+    `state`/`street_name`/etc. at all. That explains a confusing
+    DOWNSTREAM symptom this session's own new neighbor-context feature
+    hit first: `fetch_segment_neighbor_context()` read `row.get("state")`
+    from this bare stub, found nothing, and reported "No road topology
+    available for this segment's state" - a real, accurate message for
+    the degraded input it got, but NOT the actual bug (the real bug is
+    upstream, whatever's throwing inside `_process_sampled_segment`
+    itself). Before this was diagnosed, the live per-segment table had NO
+    way to show that real exception text at all - `summarize_segment_result()`
+    now also carries `note` through (`base["note"] = r.get("note")`), and
+    the Status cell shows it as a hover tooltip
+    (`compare_map.html`'s `row()`) - do this same "surface the real error,
+    don't just show a bare status word" fix on ANY future status-only
+    column error signal, not only `status: "error"` and whatever
+    discovers it next.
+    - **Real confusion this caused while chasing it**: the Compare
+      report's own "Download full report (JSON)" button (near the
+      bottom of the sample table) was assumed to also cover the Quality
+      Checker panel sitting right above it - it doesn't, it only ever
+      held the A-vs-B histogram/sample, never this run's own per-segment
+      results. Two uploads back confirmed this (no `"note"` key anywhere
+      in either file). Fixed by giving the Quality Checker its OWN
+      export - `downloadQualityCheckerReport()`, a button right next to
+      "View full report... on the Quality page", downloading
+      `window.__lastPrecisionCheckStatus` (the exact status payload
+      already in hand - segments, stats, full per-segment results
+      including each error's own `note`) with no extra fetch. If a
+      future feature's own results could be confused with a NEARBY,
+      differently-scoped download button, give it an unambiguous export
+      of its own rather than letting people guess which button covers
+      what.
+    - **Still unresolved**: what exception is actually being thrown -
+      waiting on the user to report the `note` text from a fresh run
+      (via the Status-column hover tooltip, or this new dedicated
+      download button) before this can be root-caused and fixed. Don't
+      guess further at the exception type without it.
 
 - **Model Registry Compare sidebar - browse archived speed-limit model
   variants by state/period, then compare 2-3 of them, shown on every

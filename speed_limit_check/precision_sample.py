@@ -1127,7 +1127,7 @@ def summarize_segment_result(r: dict) -> list[dict]:
     base = {
         "segment_id": r.get("segment_id"), "street_name": r.get("street_name"),
         "lat": r.get("centroid_lat"), "lon": r.get("centroid_lon"),
-        "status": r.get("status"),
+        "status": r.get("status"), "note": r.get("note"),
         "osm": r.get("speed_limit_osm_mph"), "here": r.get("speed_limit_here_mph"),
         "model": r.get("speed_limit_infer_mph_corrected") if r.get("speed_limit_infer_mph_corrected") is not None else r.get("speed_limit_infer_mph"),
     }

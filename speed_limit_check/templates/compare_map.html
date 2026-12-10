@@ -1160,7 +1160,7 @@
       return `<tr data-seg="${segIdAttr}"${clickAttrs}>
         <td title="${escapeHtml(segTitle)}">${escapeHtml(s.segment_id || '')}${dirSuffix}</td>
         <td>${escapeHtml(s.street_name || '')}</td>
-        <td>${escapeHtml(s.status || '')}</td>
+        <td${s.note ? ` title="${escapeHtml(s.note)}" style="cursor:help; text-decoration:underline dotted;"` : ''}>${escapeHtml(s.status || '')}</td>
         <td>${s.ground_truth_mph != null ? s.ground_truth_mph : '—'}</td>
         <td>${s.osm != null ? s.osm : '—'}</td>
         <td>${s.here != null ? s.here : '—'}</td>
@@ -1269,6 +1269,7 @@
         }
         if (status.status === 'done' || status.status === 'cancelled') {
           renderPrecisionCheckSummary(statusEl, jobId, status);
+          window.__lastPrecisionCheckStatus = status; // for downloadQualityCheckerReport() below
           loadPrecisionCheckHistory();
           if (runBtn) runBtn.disabled = false;
           return;
@@ -1311,8 +1312,21 @@
       </table>
       <p style="margin:8px 0 0;">
         <a href="#" onclick="openPrecisionOnQualityPage('${jobId}'); return false;" class="btn-secondary" style="text-decoration:none; display:inline-block;">View full report (snippets, maps, exports) on the Quality page &rarr;</a>
+        <button type="button" class="btn-secondary" onclick="downloadQualityCheckerReport()" style="margin-left:6px;">Download Quality Checker report (JSON)</button>
       </p>`;
   }
+
+  // A SEPARATE export from the Compare report's own "Download full
+  // report (JSON)" above (real confusion: that one only ever held the
+  // A-vs-B histogram/sample, not this run's own per-segment results/
+  // errors - two users uploaded it back expecting Quality Checker detail
+  // that was never in it). Downloads the exact status payload already
+  // in hand (segments, stats, full per-segment results, including each
+  // error's own "note") - no extra fetch needed.
+  window.downloadQualityCheckerReport = function () {
+    if (!window.__lastPrecisionCheckStatus) return;
+    downloadBlob('quality-checker-report.json', JSON.stringify(window.__lastPrecisionCheckStatus, null, 2), 'application/json');
+  };
 
   window.openPrecisionOnQualityPage = function (jobId) {
     try { localStorage.setItem('archimedes-precision-job', jobId); } catch (e) {}
