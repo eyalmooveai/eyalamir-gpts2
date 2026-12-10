@@ -1038,6 +1038,7 @@ def _pair_disagreement_map_sql(
             a.here_segment_id AS segment_id, a.street_name AS street_name,
             a.functional_class AS functional_class,
             ST_Y(ST_CENTROID(a.geom)) AS lat, ST_X(ST_CENTROID(a.geom)) AS lon,
+            ST_ASGEOJSON(a.geom) AS geom_geojson,
             {col_a} AS value_a, {col_b} AS value_b,
             ABS({col_a} - {col_b}) AS abs_diff
         FROM `{project}.{ds_a}.{tbl_a}` AS a
@@ -1114,6 +1115,7 @@ def fetch_pair_disagreement_map(
     points = [{
         "segment_id": r.segment_id, "street_name": r.street_name,
         "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
+        "geom_geojson": r.geom_geojson,
         "value_a": r.value_a, "value_b": r.value_b, "abs_diff": round(r.abs_diff, 3),
         "diff_bucket": _diff_bucket(r.abs_diff),
     } for r in rows]

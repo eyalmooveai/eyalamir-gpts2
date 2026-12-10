@@ -14,6 +14,22 @@
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
+  {# "Once we zoom in sufficiently to show individual roads, show the
+     road shape/polyline with useful animation instead of small circles"
+     (explicit) - a flowing dash pattern along each segment's own real
+     geometry (see renderResults()'s own `className: 'cmp-anim-line'`),
+     same color-by-severity the clustered circleMarker view already uses.
+     Leaflet's L.Path `className` option applies this directly to the
+     polyline's underlying SVG <path> element. #}
+  <style>
+    .cmp-anim-line {
+      stroke-dasharray: 10, 8;
+      animation: cmp-dash-flow 1s linear infinite;
+    }
+    @keyframes cmp-dash-flow {
+      to { stroke-dashoffset: -18; }
+    }
+  </style>
 {% endblock %}
 {% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / {{ 'Lanes' if model_type == 'lanes' else 'Speed Limits' }} / Compare</p>{% endblock %}
 {% block heading %}Compare{% endblock %}
@@ -153,7 +169,40 @@
       </div>`).join('');
 
   let allModels = []; // every model for the currently-selected state, from /models/all
-  let map = null, layer = null;
+  let map = null, layer = null, lineLayer = null;
+  // Below this zoom, clustered circleMarkers (the aggregated view);  at or
+  // above it, real road-shape polylines (see extra_head's own CSS for the
+  // "flowing dash" animation) - "once we zoom in sufficiently to show
+  // individual roads, show the road shape/polyline... instead of small
+  // circles" (explicit). Same threshold the cluster group's own
+  // disableClusteringAtZoom already uses, so individual markers and
+  // individual lines take over at exactly the same zoom step.
+  const ZOOM_LINE_THRESHOLD = 14;
+  const FC_WIDTH = { 1: 7, 2: 5, 3: 4, 4: 3, 5: 2 }; // same convention lanes.html/explore.html already use
+  const widthForFc = fc => FC_WIDTH[fc] || 2;
+
+  function lineLatLngsFromGeojson(geojsonStr) {
+    if (!geojsonStr) return null;
+    try {
+      const coords = JSON.parse(geojsonStr).coordinates;
+      if (!Array.isArray(coords) || coords.length < 2) return null;
+      return coords.map(c => [c[1], c[0]]);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function updateMapModeForZoom() {
+    if (!map || !layer || !lineLayer) return;
+    const showLines = map.getZoom() >= ZOOM_LINE_THRESHOLD;
+    if (showLines) {
+      if (map.hasLayer(layer)) map.removeLayer(layer);
+      if (!map.hasLayer(lineLayer)) map.addLayer(lineLayer);
+    } else {
+      if (map.hasLayer(lineLayer)) map.removeLayer(lineLayer);
+      if (!map.hasLayer(layer)) map.addLayer(layer);
+    }
+  }
 
   function ensureLeaflet() {
     if (window.L) return Promise.resolve();
@@ -492,6 +541,27 @@
         </table>
       </div>
       <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:6px 0 0;">Click a column header to sort. Search/min/max/direction narrow whichever rows are currently loaded above (the captured sample, or a server-side result after "Run with current filters") - they don't re-query by themselves.</p>
+
+      ${modelType === 'lanes' ? '' : `
+      {# "For each of the disagreements in the filtered results on that
+         compare table, I want to create a CSV and submit it for the
+         quality checker ... to generate a true quality comparison
+         between the maps" (explicit) - precision_sample.py is the one
+         feature that checks real Street View ground truth and reports
+         Precision/Recall/RMSE per source (OSM/HERE/Model), not just
+         "is this one value right" - this sends it the CURRENTLY
+         FILTERED/sorted rows above (reportFilteredSortedSample(), same
+         rows the CSV export already uses), not the whole sample/server
+         set. Real money (Street View + Vision calls per segment) - an
+         explicit button click, same posture as the Quality page's own
+         Precision Sample card (no pre-flight $ estimate there either). #}
+      <div style="margin:16px 0 0; padding:10px; border:1px solid var(--border); border-radius:8px;">
+        <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Quality checker</p>
+        <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 8px;">Verify the CURRENTLY FILTERED segments above against real Street View signs - a true precision/recall/RMSE comparison between OSM, HERE and the Model, not just this table's own A-vs-B diff. Spends real money (Street View + Vision calls, one run per click).</p>
+        <button type="button" class="btn-secondary" onclick="runPrecisionCheck()">Send filtered segments to Quality Checker</button>
+        <div id="rpt-precision-status" style="margin-top:8px;"></div>
+        <div id="rpt-precision-history" style="margin-top:10px;"></div>
+      </div>`}
     `;
 
     bodyEl.innerHTML = `
@@ -518,6 +588,9 @@
     // body/rpt-shown-count/rpt-source-note at all - nothing to populate
     // yet while the sample query is still in flight.
     if (!(partial && sampleCount === 0)) renderSampleTable();
+    // Only once the final (non-partial) report is in - not on every ~1.2s
+    // partial poll tick, which would otherwise re-fetch this needlessly.
+    if (!partial && modelType !== 'lanes') loadPrecisionCheckHistory();
   }
 
   window.reportFilterChanged = function () { renderSampleTable(); };
@@ -694,6 +767,117 @@
     downloadBlob('model-registry-compare-disagreements.csv', lines.join('\r\n'), 'text/csv');
   };
 
+  // --- Quality checker (precision-sample) launched from this report's own
+  // filtered disagreements - see app.py's /models/compare/precision-check.
+  // Real Street View/Vision spend; never auto-triggered, only an explicit
+  // button click. "Reports that take substantial time should always be
+  // saved and made easy to retrieve right next to where they are
+  // generated" (explicit, standing instruction) is why loadPrecisionCheckHistory()
+  // exists at all - the run itself is durably persisted server-side
+  // already (same disk+GCS mechanism every other precision-sample run
+  // uses), this just surfaces that history on THIS report rather than
+  // only on the Quality page's own separate "previous runs" list.
+
+  window.runPrecisionCheck = function () {
+    const statusEl = document.getElementById('rpt-precision-status');
+    if (!statusEl) return;
+    const ids = reportFilteredSortedSample().map(r => r.segment_id);
+    if (!ids.length) {
+      statusEl.innerHTML = '<span class="badge err" style="display:inline-block;">No rows in the current filter to check.</span>';
+      return;
+    }
+    const capped = ids.slice(0, 500);
+    const capNote = ids.length > 500 ? `<p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 6px;">${ids.length.toLocaleString()} segments match the current filter - only the first 500 (the real cap) will be checked.</p>` : '';
+    statusEl.innerHTML = capNote + '<div class="progress-indeterminate"></div>';
+
+    fetch('/models/compare/precision-check', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_type: modelType, key_a: reportState.keyA, key_b: reportState.keyB, column: reportState.column, segment_ids: capped }),
+    })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          return;
+        }
+        pollPrecisionCheckStatus(data.job_id);
+      })
+      .catch(err => {
+        statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+      });
+  };
+
+  function pollPrecisionCheckStatus(jobId) {
+    const statusEl = document.getElementById('rpt-precision-status');
+    if (!statusEl) return;
+    fetch(`/speed-limits/precision-sample/status/${jobId}`)
+      .then(r => r.json())
+      .then(status => {
+        if (status.status === 'error' || status.status === 'paused') {
+          statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(status.error || status.status)}</span>`;
+          return;
+        }
+        if (status.status === 'done') {
+          renderPrecisionCheckSummary(statusEl, jobId, status);
+          loadPrecisionCheckHistory();
+          return;
+        }
+        statusEl.innerHTML = '<div class="progress-indeterminate"></div>' +
+          `<p class="hint" style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${escapeHtml(status.message || 'Running…')} (${(status.segments_done || 0).toLocaleString()} of ${(status.segments_total || '?')} segments)</p>`;
+        setTimeout(() => pollPrecisionCheckStatus(jobId), 2000);
+      })
+      .catch(err => { statusEl.textContent = 'Could not poll status: ' + err.message; });
+  }
+
+  function renderPrecisionCheckSummary(container, jobId, status) {
+    const stats = status.payload && status.payload.stats;
+    if (!stats) { container.innerHTML = '<p class="hint">Done, but no stats came back.</p>'; return; }
+    const row = (label, s) => `
+      <tr>
+        <td>${label}</td>
+        <td>${s.exact_match_rate != null ? (s.exact_match_rate * 100).toFixed(1) + '%' : 'n/a'}</td>
+        <td>${s.recall != null ? (s.recall * 100).toFixed(1) + '%' : 'n/a'}</td>
+        <td>${s.rmse_mph != null ? s.rmse_mph.toFixed(2) : 'n/a'}</td>
+        <td>${(s.n_observations || 0).toLocaleString()}</td>
+      </tr>`;
+    container.innerHTML = `
+      <span class="badge ok" style="display:inline-block;">Quality check done - ${(stats.sample_size || 0).toLocaleString()} segment(s) checked via Street View</span>
+      <table class="model-lib-pair-table" style="font-size:0.8rem; margin-top:8px;">
+        <thead><tr><th>Source</th><th>Precision (exact match)</th><th>Recall</th><th>RMSE (mph)</th><th>Observations</th></tr></thead>
+        <tbody>${row('OSM', stats.osm)}${row('HERE', stats.here)}${row('Model', stats.model)}</tbody>
+      </table>
+      <p style="margin:8px 0 0;">
+        <a href="#" onclick="openPrecisionOnQualityPage('${jobId}'); return false;" class="btn-secondary" style="text-decoration:none; display:inline-block;">View full report (snippets, maps, exports) on the Quality page &rarr;</a>
+      </p>`;
+  }
+
+  window.openPrecisionOnQualityPage = function (jobId) {
+    try { localStorage.setItem('archimedes-precision-job', jobId); } catch (e) {}
+    window.open('/speed-limits', '_blank', 'noopener');
+  };
+
+  function loadPrecisionCheckHistory() {
+    const el = document.getElementById('rpt-precision-history');
+    if (!el || !reportState.keyA || !reportState.keyB || !reportState.column) return;
+    const params = new URLSearchParams({ model_type: modelType, key_a: reportState.keyA, key_b: reportState.keyB, column: reportState.column });
+    fetch(`/models/compare/precision-checks?${params.toString()}`)
+      .then(r => r.json())
+      .then(data => {
+        const jobs = data.jobs || [];
+        if (!jobs.length) { el.innerHTML = ''; return; }
+        el.innerHTML = `
+          <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 4px;">Previous quality checks for this pair:</p>
+          <ul style="margin:0; padding-left:18px; font-size:0.78rem;">
+            ${jobs.map(j => {
+              const when = j.created_at ? new Date(j.created_at).toLocaleString() : '';
+              const label = j.status === 'done' ? 'View results' : (j.status || 'unknown');
+              return `<li>${escapeHtml(when)} - ${escapeHtml(j.status || '')} <a href="#" onclick="openPrecisionOnQualityPage('${j.job_id}'); return false;">${escapeHtml(label)}</a></li>`;
+            }).join('')}
+          </ul>`;
+      })
+      .catch(() => { /* best-effort history - never block the page over it */ });
+  }
+
   window.cmpRunCompare = function () {
     const keyA = document.getElementById('cmp-model-a').value;
     const keyB = document.getElementById('cmp-model-b').value;
@@ -844,9 +1028,17 @@
         // country. L.markerClusterGroup shares L.LayerGroup's own API
         // (clearLayers(), addTo()), so nothing below this line needed to
         // change to adopt it.
-        layer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: 14 }).addTo(map);
+        layer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: ZOOM_LINE_THRESHOLD });
+        // The real-geometry view (ZOOM_LINE_THRESHOLD and above) - a plain
+        // layerGroup, not clustered: individual roads are already spaced
+        // out enough at that zoom that clustering them would just hide
+        // the shapes this view exists to show.
+        lineLayer = L.layerGroup();
+        map.addLayer(layer);
+        map.on('zoomend', updateMapModeForZoom);
       }
       layer.clearLayers();
+      lineLayer.clearLayers();
 
       const diffs = withLoc.map(p => p.abs_diff);
       const minD = Math.min(...diffs), maxD = Math.max(...diffs);
@@ -854,19 +1046,38 @@
 
       withLoc.forEach(p => {
         const color = colorFor(p.diff_bucket);
+        const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
+        const dirNote = p.direction != null ? ` · dir ${p.direction}` : '';
+        const popupHtml = `
+          <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
+          FC ${p.functional_class ?? 'n/a'} · A: ${p.value_a} · B: ${p.value_b} · |diff|: ${p.abs_diff}<br>
+          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`;
+
         const marker = L.circleMarker([p.lat, p.lon], {
           radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8,
         });
-        const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
-        const dirNote = p.direction != null ? ` · dir ${p.direction}` : '';
-        marker.bindPopup(`
-          <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
-          FC ${p.functional_class ?? 'n/a'} · A: ${p.value_a} · B: ${p.value_b} · |diff|: ${p.abs_diff}<br>
-          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`);
+        marker.bindPopup(popupHtml);
         marker.addTo(layer);
+
+        // Real road shape for the zoomed-in view - "you have the full
+        // shape from the tables themselves" (explicit). A segment with no
+        // usable geometry (shouldn't normally happen, but never assume)
+        // still falls back to a point rather than vanishing from this
+        // view, same fallback convention lanes.html already uses.
+        const latlngs = lineLatLngsFromGeojson(p.geom_geojson);
+        const lineShape = latlngs
+          ? L.polyline(latlngs, { color, weight: widthForFc(p.functional_class), opacity: 0.9, className: 'cmp-anim-line' })
+          : L.circleMarker([p.lat, p.lon], { radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8 });
+        lineShape.bindPopup(popupHtml);
+        lineShape.addTo(lineLayer);
       });
       setTimeout(() => map.invalidateSize(), 0);
       map.fitBounds(L.latLngBounds(withLoc.map(p => [p.lat, p.lon])), { padding: [24, 24] });
+      // fitBounds() picks the zoom asynchronously-ish (it's synchronous,
+      // but only settles once the container has a real size - see the
+      // invalidateSize() above) - defer the initial cluster/line decision
+      // a tick so map.getZoom() already reflects where fitBounds landed.
+      setTimeout(updateMapModeForZoom, 50);
     }).catch(err => {
       document.getElementById('cmp-map-status').textContent += ' (map library failed to load: ' + err.message + ')';
     });

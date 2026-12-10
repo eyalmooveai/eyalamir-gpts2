@@ -478,6 +478,7 @@ def fetch_lanes_pair_disagreement_map(
             a.here_segment_id AS segment_id, a.direction AS direction,
             r.street_name AS street_name, r.functional_class AS functional_class,
             ST_Y(ST_CENTROID(r.shape_geom)) AS lat, ST_X(ST_CENTROID(r.shape_geom)) AS lon,
+            ST_ASGEOJSON(r.shape_geom) AS geom_geojson,
             a.number_of_lanes AS value_a, b.number_of_lanes AS value_b,
             ABS(a.number_of_lanes - b.number_of_lanes) AS abs_diff
         FROM `{project}.{ds_a}.{tbl_a}` AS a
@@ -504,6 +505,7 @@ def fetch_lanes_pair_disagreement_map(
     points = [{
         "segment_id": r.segment_id, "direction": r.direction, "street_name": r.street_name,
         "functional_class": r.functional_class, "lat": r.lat, "lon": r.lon,
+        "geom_geojson": r.geom_geojson,
         "value_a": r.value_a, "value_b": r.value_b, "abs_diff": r.abs_diff,
         "diff_bucket": _diff_bucket(r.abs_diff),
     } for r in rows]

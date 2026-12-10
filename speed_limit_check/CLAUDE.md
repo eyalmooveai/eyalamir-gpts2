@@ -1,5 +1,29 @@
 # speed_limit_check - working conventions
 
+- **Standing rule, explicit: "reports that take substantial time should
+  always be saved and made easy to retrieve in the application right
+  next to where they are generated."** Applies to every feature in this
+  app, not just the one being built when this was said (the Model
+  Registry Compare -> Quality Checker bridge, see the Model Registry
+  Compare section below) - two separate requirements, both already true
+  of the big existing time-consuming features here (precision-sample,
+  the Evaluator, the sign checker: all durably persisted to disk+GCS,
+  all resumable, all listed on their own page) but worth restating
+  explicitly for any NEW one:
+  1. **Saved**: a durable record (disk + GCS mirror, this app's existing
+     pattern - `_persist_precision_job`/`bq_writer.py`/`gcs_cache_push`
+     are the established mechanisms, not a new one) that survives a
+     restart and a page reload, not just in-memory/JS state.
+  2. **Easy to retrieve right next to where it's generated**: not only
+     on a separate "all runs" list elsewhere in the app (useful too, but
+     not a substitute) - the page/tab that LAUNCHED a long-running
+     report should itself show "this has already been run, here's where
+     to find it" on a later visit, without the user having to remember a
+     job id or go hunting. When a long-running feature is launched FROM
+     another page's own data (e.g. Quality Checker runs launched from a
+     Model Registry Compare report), persist that originating
+     association too (a small durable index, not just the run itself),
+     so the launching page can list its own prior runs.
 - This app is "Archimedes", MooveAI's platform for data science on
   movement data - a window into how MooveAI's road-intelligence models
   work, their results, and their performance (not just a "quality
@@ -1335,6 +1359,57 @@
     same "don't forget the new module" mistake this file already warns
     about more than once above.
 
+- **Every map in this app that plots many road-segment points: cluster
+  when zoomed out, real road-shape polylines (animated) once zoomed in
+  enough to see individual roads.** ("in the map (any of the maps we have
+  in this application) use the same animation you have here... once we
+  zoom in sufficiently to show individual roads, show the road shape/
+  polyline with useful animation instead of small circles. you have the
+  full shape from the tables themselves" - explicit, after clustering was
+  first added to `/models/compare-map`'s own differences map to fix "the
+  map visualization is almost useless" on a nationwide result). The
+  pattern, applied identically everywhere it's used:
+  - **Two Leaflet layers, toggled on `zoomend`**: `L.markerClusterGroup`
+    (circleMarkers, clustered - the zoomed-out view) and a plain
+    `L.layerGroup` of `L.polyline`s built from each point's own
+    `ST_ASGEOJSON(geom)` (a `geom_geojson` field added to every map query
+    below - cost-neutral, since `geom` was already being read for the
+    existing centroid lat/lon; confirmed via a live dry run showing
+    identical `totalBytesProcessed` before/after adding it). Above a
+    fixed zoom threshold (14 on the bigger pages, 15 on the sidebar's own
+    small inline map), the cluster layer is removed and the line layer
+    added, and vice versa below it - never both at once. A point with no
+    usable geometry (shouldn't normally happen) falls back to a plain
+    circleMarker in the line layer too, rather than vanishing from that
+    view.
+  - **The animation**: a flowing dashed stroke
+    (`stroke-dasharray`/`@keyframes ... stroke-dashoffset`) via Leaflet's
+    `L.Path` `className` option, naming a small CSS class each page
+    defines itself (`.cmp-anim-line`/`.mlib-anim-line`/`.issue-anim-line` -
+    same per-template duplication convention as `escapeHtml` elsewhere in
+    this app, not a shared CSS file).
+  - **Where this is wired up**: `/models/compare-map`'s own differences
+    map (`model_library.fetch_pair_disagreement_map`/
+    `lane_library.fetch_lanes_pair_disagreement_map`, both now select
+    `geom_geojson`); the Model Registry Compare sidebar's smaller inline
+    per-pair map (same backend, `/models/compare/map` - gained its own
+    lazy `ensureMarkerCluster()` alongside the existing lazy
+    `ensureLeaflet()`, since this sidebar is included on every page and
+    must not force-load either library on a page that never uses a map);
+    the Quality page's issue map and Explore's Mismatches-mode map (both
+    share `quality_metrics.build_sample_mismatches_query`/
+    `fetch_sample_mismatches` - one backend change, `app.py`'s
+    `/speed-limits/sample-mismatches` route also had to add `geom_geojson`
+    to its own explicit field allowlist, not just the query). Explore's
+    Network mode and `/lanes` were NOT touched - both already always draw
+    real line geometry with no point/cluster view to toggle away from
+    (see those features' own earlier follow-ups); the sign checker/
+    Evaluator/precision-sample maps were left for a later pass (different
+    enough - candidate outcomes and camera-position observations, not a
+    clean 1:1 "this point is this road segment" the way every map above
+    is) - extend this same pattern there if that's ever asked for, rather
+    than inventing a second one.
+
 - **Model Registry Compare sidebar - browse archived speed-limit model
   variants by state/period, then compare 2-3 of them, shown on every
   page.** Originally built as a flat "pick two" list over
@@ -1940,6 +2015,74 @@
       a `state` column only the nationwide `US` archive table actually
       carries (not every per-state archive), which is a real backend
       change, not a free client-side read like the two above.
+  - **Follow-up, real complaint: "re the large job, what is the SQL?
+    this should be a quick job."** Read `calc.model_registry_compare_models`/
+    `calc.model_registry_relate_columns`'s own live DDL (read-only, not
+    assumed) - confirmed its real work is a plain two-table join plus a
+    THIRD, wholly wasted self-join (the generic "relate" pivot a 2-way
+    compare doesn't need - `value_relate` has always been discarded).
+    `compare_models()` no longer calls that procedure at all -
+    `model_library._pair_aggregate_sql`/`_pair_sample_sql` are two plain
+    queries it builds itself instead (a tiny single-row SQL aggregate for
+    summary+histogram, then a separate capped worst-first sample) - see
+    that module's own docstring follow-up for the full reasoning. The
+    aggregate fires its own `on_event("pair_partial", ...)` the moment it
+    lands, well before the (also small, but separate) sample query does -
+    "break it into parts, show each result" (explicit) - and both
+    `compare_map.html`/`_model_library_sidebar.html` render that as a
+    live preview instead of showing nothing but a spinner for the whole
+    pair. The running-status label also switched from the tag name
+    (often identical on both sides, e.g. "avgspeed_only vs
+    avgspeed_only" when comparing two periods of the same tag - the
+    original cross-period use case) to the two periods being compared.
+  - **Follow-up: "for each of the disagreements in the filtered results
+    on that compare table I want to ... submit it for the quality
+    checker ... to generate a true quality comparison between the maps
+    which will then get transmitted back to the comparison tab."**
+    `precision_sample.py` is the right target - it's the one feature
+    that checks real Street View ground truth and reports Precision/
+    Recall/RMSE for OSM vs. HERE vs. the Model ("between the maps"),
+    not just find_bad_speed_limit.py's narrower "is this one value
+    wrong" check. Gave it a SECOND way to choose which segments to
+    check, alongside its existing random weighted draw:
+    `fetch_segments_by_ids()` (same row shape as
+    `sample_segments_weighted_by_length()`, so every downstream step -
+    the walk/check pipeline, checkpoint/resume, stats, BigQuery save -
+    needed zero changes) and a new `segment_ids`/`source_context` param
+    on `run_precision_sample()` itself (mutually exclusive with
+    `functional_class_lt`/`sample_size`; ignored on `resume_from`, same
+    as those - a resumed run's own checkpoint is always authoritative).
+    `app.py`'s `/models/compare/precision-check` (launch) resolves
+    `key_a` through the same `_resolve_models_by_keys()` every other
+    `/models/*` route uses (never a raw client-supplied table name) and
+    checks against ITS archived_details_table - the same table the
+    compare report's own sample rows already came from. Reuses the
+    entire existing precision-sample job store/background-thread/
+    resumability machinery (`_run_precision_job_for_segments` mirrors
+    `_run_precision_job`, just with a different dataset/segment source) -
+    same real-money posture as the existing Quality-page card (no daily
+    $ cap on this feature, just the fixed `MAX_SAMPLE_SIZE`/500 ceiling),
+    never auto-triggered, only an explicit button click on the already-
+    filtered/sorted rows (`reportFilteredSortedSample()`, the same rows
+    the CSV export already uses).
+    - **"Transmitted back to the comparison tab"**: once the job
+      finishes, the Compare report shows a lightweight inline summary
+      (Precision/Recall/RMSE per source, from `payload.stats`) right
+      there - not the full rich view (snippets, mini-maps, per-
+      observation tables), which stays on the Quality page's own
+      already-built rendering rather than being duplicated a second
+      time; a "View full report" link writes the job id into the SAME
+      `localStorage['archimedes-precision-job']` key `quality.html`
+      already auto-reopens on load, so clicking it just works with zero
+      new viewer code.
+    - **Durable, retrievable right where it's launched** (see this
+      file's own opening standing rule) - `app.py`'s small
+      `_PRECISION_COMPARE_INDEX_FILE` (disk + GCS, same mirroring
+      pattern as every other durable record here) maps
+      `(model_type, the pair's two keys sorted, column)` to every job id
+      ever launched from it, so the Compare report's own "Previous
+      quality checks for this pair" list survives a reload or a new
+      session - not just an in-page/JS-only memory of the current visit.
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October

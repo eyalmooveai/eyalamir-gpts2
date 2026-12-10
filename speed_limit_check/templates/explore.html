@@ -2,6 +2,19 @@
 {% block extra_head %}
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  {# Clustering (zoomed out) + real road-shape polylines, flowing-dash
+     animated, once zoomed in enough to show individual roads (explicit,
+     applied across every map in this app - same pattern
+     /models/compare-map's own differences map established). Only
+     Mismatches mode uses this - Network mode already always draws real
+     lines with no cluster/point view. #}
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
+  <style>
+    .issue-anim-line { stroke-dasharray: 10, 8; animation: issue-dash-flow 1s linear infinite; }
+    @keyframes issue-dash-flow { to { stroke-dashoffset: -18; } }
+  </style>
 {% endblock %}
 {% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / Explore</p>{% endblock %}
 {% block heading %}Explore{% endblock %}
@@ -121,12 +134,37 @@
 
   const statesLabel = {{ selected_states|tojson }} ? {{ selected_states|tojson }} : 'nationwide';
 
-  function ensureMap() {
+  // Clustering (zoomed out) + real road-shape polylines (zoomed in) instead
+  // of small circles, once zoom is high enough to show individual roads -
+  // same pattern /models/compare-map's own differences map established
+  // (explicit: "any of the maps we have in this application"). Only
+  // Mismatches mode needs this (opts.cluster) - Network mode already
+  // always draws real lines, no point/cluster view to toggle away from.
+  const EXPLORE_ZOOM_LINE_THRESHOLD = 14;
+  function ensureMap(opts) {
+    opts = opts || {};
     mapEl.style.display = 'block';
     if (typeof L === 'undefined') return null;
     const map = L.map('explore-map', { scrollWheelZoom: false });
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-    return { map, layer: L.layerGroup().addTo(map) };
+    if (!opts.cluster) {
+      return { map, layer: L.layerGroup().addTo(map) };
+    }
+    const layer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: EXPLORE_ZOOM_LINE_THRESHOLD });
+    const lineLayer = L.layerGroup();
+    map.addLayer(layer);
+    function updateMode() {
+      const showLines = map.getZoom() >= EXPLORE_ZOOM_LINE_THRESHOLD;
+      if (showLines) {
+        if (map.hasLayer(layer)) map.removeLayer(layer);
+        if (!map.hasLayer(lineLayer)) map.addLayer(lineLayer);
+      } else {
+        if (map.hasLayer(lineLayer)) map.removeLayer(lineLayer);
+        if (!map.hasLayer(layer)) map.addLayer(layer);
+      }
+    }
+    map.on('zoomend', updateMode);
+    return { map, layer, lineLayer, updateMode };
   }
 
   // --- Mismatches mode (original behavior) --------------------------------
@@ -155,7 +193,7 @@
           : `No segments currently fail the "${metricName}" condition under these settings.`;
         if (!points.length) return;
 
-        const m = ensureMap();
+        const m = ensureMap({ cluster: true });
         if (!m) { msgEl.textContent += ' (Map library failed to load.)'; return; }
         const errColor = getComputedStyle(document.documentElement).getPropertyValue('--err').trim() || '#c62828';
         const magnitudes = points.map(p => p.magnitude).filter(x => typeof x === 'number');
@@ -168,17 +206,27 @@
           coords.push([lat, lon]);
           const frac = maxMag > minMag ? (p.magnitude - minMag) / (maxMag - minMag) : 0.5;
           const radius = 5 + frac * 10;
-          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
           const bits = [`<strong>${escapeHtml(p.segment_id)}</strong>`];
           if (p.street_name) bits.push(escapeHtml(p.street_name));
           bits.push(`${escapeHtml(metricName)}: off by ${Number(p.magnitude).toFixed(1)} mph`);
           if (p.state) bits.push(escapeHtml(p.state));
           bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
-          marker.bindPopup(bits.join('<br>'));
+          const popupHtml = bits.join('<br>');
+
+          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
+          marker.bindPopup(popupHtml);
           marker.addTo(m.layer);
+
+          const latlngs = lineLatLngs(p.geom_geojson);
+          const lineShape = (latlngs.length >= 2)
+            ? L.polyline(latlngs, { color: errColor, weight: 4, opacity: 0.9, className: 'issue-anim-line' })
+            : L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
+          lineShape.bindPopup(popupHtml);
+          lineShape.addTo(m.lineLayer);
         });
         setTimeout(() => m.map.invalidateSize(), 0);
         if (coords.length) m.map.fitBounds(coords, { padding: [24, 24], maxZoom: 12 });
+        setTimeout(m.updateMode, 50);
       })
       .catch(err => { msgEl.textContent = 'Could not load a live sample: ' + err.message; });
   }

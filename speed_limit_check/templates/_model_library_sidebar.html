@@ -142,6 +142,24 @@
   note disappear right then, rather than keep claiming a connection the
   user has already moved past by picking something else themselves.
 #}
+{# "Once we zoom in sufficiently to show individual roads, show the road
+   shape/polyline with useful animation instead of small circles"
+   (explicit, applied to every map in this app) - a flowing-dash pattern
+   on each per-pair map's real-geometry polyline view, see
+   renderPairMapResults()'s own `className: 'mlib-anim-line'`. Static CSS
+   (cheap, no JS library needed) even though this sidebar otherwise lazy-
+   loads Leaflet/markercluster themselves (ensureLeaflet/ensureMarkerCluster
+   below) - it's included on every page, including ones that never touch
+   a map at all. #}
+<style>
+  .mlib-anim-line {
+    stroke-dasharray: 8, 6;
+    animation: mlib-dash-flow 1s linear infinite;
+  }
+  @keyframes mlib-dash-flow {
+    to { stroke-dashoffset: -14; }
+  }
+</style>
 <button type="button" class="model-lib-tab" id="model-lib-tab" onclick="toggleModelLib()">Models</button>
 <aside class="model-lib-panel" id="model-lib-panel">
   <button type="button" class="model-lib-close" onclick="toggleModelLib(false)" aria-label="Close">&times;</button>
@@ -994,6 +1012,54 @@
     return window.__mlibLeafletLoading;
   }
 
+  function ensureMarkerCluster() {
+    if (window.L && window.L.markerClusterGroup) return Promise.resolve();
+    if (window.__mlibClusterLoading) return window.__mlibClusterLoading;
+    window.__mlibClusterLoading = ensureLeaflet().then(() => new Promise((resolve, reject) => {
+      const css1 = document.createElement('link');
+      css1.rel = 'stylesheet';
+      css1.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css';
+      document.head.appendChild(css1);
+      const css2 = document.createElement('link');
+      css2.rel = 'stylesheet';
+      css2.href = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css';
+      document.head.appendChild(css2);
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js';
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('Could not load the map clustering library.'));
+      document.head.appendChild(script);
+    }));
+    return window.__mlibClusterLoading;
+  }
+
+  const MLIB_ZOOM_LINE_THRESHOLD = 15; // a bit tighter than the full-page map's own 14 - this canvas is much smaller
+  const MLIB_FC_WIDTH = { 1: 6, 2: 5, 3: 4, 4: 3, 5: 2 };
+  const mlibWidthForFc = fc => MLIB_FC_WIDTH[fc] || 2;
+
+  function mlibLineLatLngsFromGeojson(geojsonStr) {
+    if (!geojsonStr) return null;
+    try {
+      const coords = JSON.parse(geojsonStr).coordinates;
+      if (!Array.isArray(coords) || coords.length < 2) return null;
+      return coords.map(c => [c[1], c[0]]);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function mlibUpdateMapModeForZoom(map) {
+    if (!map || !map.__layer || !map.__lineLayer) return;
+    const showLines = map.getZoom() >= MLIB_ZOOM_LINE_THRESHOLD;
+    if (showLines) {
+      if (map.hasLayer(map.__layer)) map.removeLayer(map.__layer);
+      if (!map.hasLayer(map.__lineLayer)) map.addLayer(map.__lineLayer);
+    } else {
+      if (map.hasLayer(map.__lineLayer)) map.removeLayer(map.__lineLayer);
+      if (!map.hasLayer(map.__layer)) map.addLayer(map.__layer);
+    }
+  }
+
   window.runPairMap = function (idx, keyA, keyB, column) {
     const fcInput = document.getElementById(`mlib-map-fc-${idx}`);
     const diffInput = document.getElementById(`mlib-map-diff-${idx}`);
@@ -1065,17 +1131,26 @@
     const withLoc = points.filter(p => p.lat != null && p.lon != null);
     if (!withLoc.length) { mapEl.style.display = 'none'; return; }
 
-    ensureLeaflet().then(() => {
+    ensureMarkerCluster().then(() => {
       mapEl.style.display = 'block';
       if (!pairMaps[idx]) {
         pairMaps[idx] = L.map(mapEl);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
           attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
         }).addTo(pairMaps[idx]);
-        pairMaps[idx].__layer = L.layerGroup().addTo(pairMaps[idx]);
+        // Clustering (zoomed out) + real road-shape polylines (zoomed in
+        // - see MLIB_ZOOM_LINE_THRESHOLD) - same pattern
+        // /models/compare-map's own full-page map uses, just at this
+        // canvas's smaller scale and without the severity-bucket coloring
+        // that map has (this one's always been a flat single color).
+        pairMaps[idx].__layer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: MLIB_ZOOM_LINE_THRESHOLD });
+        pairMaps[idx].__lineLayer = L.layerGroup();
+        pairMaps[idx].addLayer(pairMaps[idx].__layer);
+        pairMaps[idx].on('zoomend', () => mlibUpdateMapModeForZoom(pairMaps[idx]));
       }
       const map = pairMaps[idx];
       map.__layer.clearLayers();
+      map.__lineLayer.clearLayers();
 
       // Marker radius scaled by THIS result set's own min/max abs_diff -
       // same "relative to the sample's own range, not a fixed scale"
@@ -1087,25 +1162,35 @@
       const radiusFor = d => (minD === maxD) ? 8 : 5 + 9 * ((d - minD) / (maxD - minD));
 
       withLoc.forEach(p => {
-        const marker = L.circleMarker([p.lat, p.lon], {
-          radius: radiusFor(p.abs_diff), color: '#00b5ad', fillColor: '#00b5ad', fillOpacity: 0.6, weight: 1,
-        });
         const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
         // p.direction is only present for a lanes pair (two directions of
         // the same segment are two distinct, real disagreements, not a
         // duplicate marker) - speed-limits points simply have none.
         const dirNote = p.direction != null ? ` &middot; dir ${p.direction}` : '';
-        marker.bindPopup(`
+        const popupHtml = `
           <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
           FC ${p.functional_class ?? 'n/a'} &middot; A: ${p.value_a} &middot; B: ${p.value_b} &middot; |diff|: ${p.abs_diff}<br>
-          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`);
+          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`;
+
+        const marker = L.circleMarker([p.lat, p.lon], {
+          radius: radiusFor(p.abs_diff), color: '#00b5ad', fillColor: '#00b5ad', fillOpacity: 0.6, weight: 1,
+        });
+        marker.bindPopup(popupHtml);
         marker.addTo(map.__layer);
+
+        const latlngs = mlibLineLatLngsFromGeojson(p.geom_geojson);
+        const lineShape = latlngs
+          ? L.polyline(latlngs, { color: '#00b5ad', weight: mlibWidthForFc(p.functional_class), opacity: 0.9, className: 'mlib-anim-line' })
+          : L.circleMarker([p.lat, p.lon], { radius: radiusFor(p.abs_diff), color: '#00b5ad', fillColor: '#00b5ad', fillOpacity: 0.6, weight: 1 });
+        lineShape.bindPopup(popupHtml);
+        lineShape.addTo(map.__lineLayer);
       });
       map.fitBounds(L.latLngBounds(withLoc.map(p => [p.lat, p.lon])), { padding: [16, 16] });
       // The container was display:none until the line above just set it
       // to block - Leaflet sized itself against a 0x0 box if this isn't
       // called after it's actually visible.
       setTimeout(() => map.invalidateSize(), 50);
+      setTimeout(() => mlibUpdateMapModeForZoom(map), 100);
     }).catch(err => {
       statusEl.innerHTML += ` <span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
     });

@@ -410,6 +410,7 @@ def build_sample_mismatches_query(
         SELECT
           here_segment_id, street_name, functional_class, state,
           ST_Y(ST_CENTROID(geom)) AS lat, ST_X(ST_CENTROID(geom)) AS lon,
+          ST_ASGEOJSON(geom) AS geom_geojson,
           {f.infer_field} AS infer_value,
           {magnitude_expr} AS magnitude
         FROM `{f.project}.{f.dataset}.{f.table}`

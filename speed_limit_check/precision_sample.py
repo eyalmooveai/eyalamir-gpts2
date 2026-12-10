@@ -308,6 +308,42 @@ def sample_segments_weighted_by_length(
     return [dict(row.items()) for row in client.query(query, job_config=job_config).result()]
 
 
+def fetch_segments_by_ids(project: str, dataset: str, table: str, segment_ids: list[str], *, client: "bigquery.Client") -> list[dict]:
+    """The explicit-selection counterpart to sample_segments_weighted_by_length()
+    above - "generate a true quality comparison between the maps" for a
+    hand-picked list of segments (the Model Registry Compare report's own
+    filtered disagreements) instead of a random disagreement draw. Returns
+    the IDENTICAL row shape that function does (same SELECT * EXCEPT/REPLACE
+    + centroid/geojson derivations), specifically so run_precision_sample()
+    below needs no changes to anything downstream of "sampled_rows" -
+    _process_sampled_segment, the checkpoint format, the stats/report
+    code all stay exactly the same regardless of how the segments were
+    chosen. No WHERE-clause agreement/functional-class filter here - the
+    caller already decided exactly which segments it wants checked, so
+    there's nothing left for this query to filter by beyond the id list
+    itself. Order follows `segment_ids` (via a JOIN against an ordinal
+    UNNEST), so a caller's own "worst first" ordering survives into the
+    report rather than coming back in arbitrary table-scan order."""
+    full_row = """* EXCEPT (geom) REPLACE (ROUND(speed_limit_here_mph) AS speed_limit_here_mph),
+          ST_Y(ST_CENTROID(geom)) AS centroid_lat,
+          ST_X(ST_CENTROID(geom)) AS centroid_lon,
+          ST_ASGEOJSON(geom) AS geom_geojson"""
+    query = f"""
+        WITH wanted AS (
+          SELECT here_segment_id, ord
+          FROM UNNEST(@p_ids) AS here_segment_id WITH OFFSET AS ord
+        )
+        SELECT t.{full_row}
+        FROM `{project}.{dataset}.{table}` AS t
+        JOIN wanted USING (here_segment_id)
+        ORDER BY wanted.ord
+    """
+    job_config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ArrayQueryParameter("p_ids", "STRING", segment_ids),
+    ])
+    return [dict(row.items()) for row in client.query(query, job_config=job_config).result()]
+
+
 def _population_sql(project: str, dataset: str, table: str) -> str:
     return f"""
         SELECT
@@ -1264,6 +1300,7 @@ def run_precision_sample(
     *, project: str = DEFAULT_PROJECT, dataset: str = DEFAULT_DATASET,
     table: Optional[str] = None, state: Optional[str] = None,
     functional_class_lt: Optional[int] = None, sample_size: Optional[int] = None, sampling_method: str = DEFAULT_SAMPLING_METHOD,
+    segment_ids: Optional[list[str]] = None, source_context: Optional[dict] = None,
     max_walk_back: int = DEFAULT_MAX_WALK_BACK, concurrency: int = DEFAULT_CONCURRENCY,
     tolerance_mph: float = 0.0,
     walk_segment: bool = False, walk_segment_spacing_m: float = 15.0,
@@ -1299,6 +1336,19 @@ def run_precision_sample(
     so a resumed run can't silently drift from what it's actually
     continuing.
 
+    Pass `segment_ids` (and no `functional_class_lt`/`sample_size`) to
+    check an EXPLICIT, caller-chosen list of segments instead of a random
+    weighted draw - "generate a true quality comparison between the maps"
+    for exactly a Model Registry Compare report's own filtered
+    disagreements (see app.py's /models/compare/precision-check). Uses
+    fetch_segments_by_ids() instead of sample_segments_weighted_by_length()
+    for the one "sampling" step; every downstream step (walk/check each
+    segment, stats, checkpoint/resume, BigQuery save) is unchanged, since
+    both functions return the identical row shape. `source_context` is an
+    arbitrary small dict (e.g. the originating compare pair's key_a/
+    key_b/column) carried into `config`/the checkpoint purely for display -
+    this function never interprets it.
+
     on_event(event, **kwargs) is called for progress reporting, same shape
     model_library.compare_models()'s own callback convention uses:
       - "resuming", resume_from=str, already_done=int, remaining=int: only
@@ -1319,19 +1369,30 @@ def run_precision_sample(
         resume_checkpoint_path = resume_from if resume_from.name == _CHECKPOINT_FILENAME else resume_from / _CHECKPOINT_FILENAME
         checkpoint = load_checkpoint(resume_checkpoint_path)
         prior_config = checkpoint["config"]
-        if table is not None or state is not None or functional_class_lt is not None or sample_size is not None:
-            log("Resuming: ignoring explicit table/state/functional_class_lt/sample_size - using the checkpoint's own config instead.")
+        if table is not None or state is not None or functional_class_lt is not None or sample_size is not None or segment_ids is not None:
+            log("Resuming: ignoring explicit table/state/functional_class_lt/sample_size/segment_ids - using the checkpoint's own config instead.")
         project, dataset, table = prior_config["project"], prior_config["dataset"], prior_config["table"]
         state, functional_class_lt = prior_config["state"], prior_config["functional_class_lt"]
         sample_size = prior_config["sample_size_requested"]
         sampling_method = prior_config.get("sampling_method", DEFAULT_SAMPLING_METHOD)   # runs saved before the option were pooled + length-weighted (A1)
+        source_context = prior_config.get("source_context")
+        segment_ids = None  # the checkpoint's own sampled_rows is authoritative - no re-fetch needed either way
         max_walk_back, tolerance_mph, concurrency = prior_config["max_walk_back"], prior_config["tolerance_mph"], prior_config["concurrency"]
         walk_segment, walk_segment_spacing_m = prior_config["walk_segment"], prior_config["walk_segment_spacing_m"]
         side_mode, side_offset_m, auto_side_offset = prior_config["side_mode"], prior_config["side_offset_m"], prior_config["auto_side_offset"]
         headings, headings_relative, fov = tuple(prior_config["headings"]), prior_config["headings_relative"], prior_config["fov"]
+    elif segment_ids is not None:
+        if table is None or state is None:
+            raise SamplingError("table and state are required.")
+        if not segment_ids:
+            raise SamplingError("segment_ids must be a non-empty list.")
+        segment_ids = segment_ids[:MAX_SAMPLE_SIZE]
+        sample_size = len(segment_ids)
+        functional_class_lt = None
+        sampling_method = "explicit_ids"
     else:
         if table is None or state is None or functional_class_lt is None or sample_size is None:
-            raise SamplingError("table, state, functional_class_lt, and sample_size are required unless resume_from is given.")
+            raise SamplingError("table, state, functional_class_lt, and sample_size are required unless resume_from or segment_ids is given.")
 
     _validate_identifier(project, PROJECT_RE, "project")
     _validate_identifier(dataset, DATASET_RE, "dataset")
@@ -1366,6 +1427,15 @@ def run_precision_sample(
         sampled_rows = checkpoint["sampled_rows"]
         prior_results_by_id = {r["segment_id"]: r for r in checkpoint["results"] if r.get("status") != "error"}
         on_event("resuming", resume_from=str(resume_checkpoint_path), already_done=len(prior_results_by_id), remaining=len(sampled_rows) - len(prior_results_by_id))
+    elif segment_ids is not None:
+        on_event("sampling")
+        try:
+            sampled_rows = fetch_segments_by_ids(project, dataset, table, segment_ids, client=bq_client)
+        except Exception as e:
+            raise SamplingError(f"Segment lookup query failed: {type(e).__name__}: {e}") from e
+        if not sampled_rows:
+            raise SamplingError("None of the given segment ids were found in that table.")
+        prior_results_by_id = {}
     else:
         on_event("sampling")
         try:
@@ -1389,6 +1459,7 @@ def run_precision_sample(
         "project": project, "dataset": dataset, "table": table, "state": state.upper(),
         "functional_class_lt": functional_class_lt,
         "sample_size_requested": sample_size, "sample_size_actual": len(sampled_rows), "sampling_method": sampling_method,
+        "source_context": source_context,  # e.g. {"origin": "compare", "key_a":..., "key_b":..., "column":...} - display only, see this function's own docstring
         "max_walk_back": max_walk_back, "tolerance_mph": tolerance_mph, "concurrency": concurrency,
         "walk_segment": walk_segment, "walk_segment_spacing_m": walk_segment_spacing_m,
         "side_mode": side_mode, "side_offset_m": side_offset_m, "auto_side_offset": auto_side_offset,

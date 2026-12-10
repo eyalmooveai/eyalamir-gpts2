@@ -932,6 +932,126 @@ def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt:
     _update_precision_job(job_id, status="done", payload=payload, api_calls=payload["api_calls"])
 
 
+# --- Precision-sample launched from a Model Registry Compare report -----
+# "for each of the disagreements in the filtered results on that compare
+# table I want to be able to create a csv ... and submit it for the
+# quality checker ... to generate a true quality comparison between the
+# maps" (explicit) - precision_sample.py is the right tool for "a true
+# quality comparison between the maps" (it's the one feature that checks
+# Street View ground truth and reports Precision/Recall/RMSE for OSM vs
+# HERE vs the Model, not just "is this one value right") - this just
+# gives it a second way to pick which segments to check (an explicit
+# list instead of a random weighted draw), reusing every other part of
+# the exact same pipeline (job store, resumability, cost posture).
+#
+# "Reports that take substantial time should always be saved and made
+# easy to retrieve in the application right next to where they are
+# generated" (explicit, standing instruction - see also this app's
+# CLAUDE.md) - a precision-sample job is ALREADY durably persisted
+# (_persist_precision_job, disk + GCS) and listable on the Quality page,
+# but that list isn't scoped to one specific compare pair. _PRECISION_COMPARE_INDEX
+# is a small, durable (disk + GCS, same mirroring as every other durable
+# record here) map from (model_type, the pair's two keys sorted, column)
+# to every job id ever launched from it, so the Compare report itself can
+# show "previous quality checks for this pair" even after a reload or a
+# new session - not just while the tab that launched it is still open.
+
+_PRECISION_COMPARE_INDEX_FILE = PRECISION_OUT_DIR / "_compare_index.json"
+_PRECISION_COMPARE_INDEX_LOCK = threading.Lock()
+
+
+def _compare_pair_index_key(model_type: str, key_a: str, key_b: str, column: str) -> str:
+    # Order-independent (A-vs-B and B-vs-A are the same comparison).
+    return f"{model_type}:{'|'.join(sorted([key_a, key_b]))}:{column}"
+
+
+def _record_precision_job_for_pair(model_type: str, key_a: str, key_b: str, column: str, job_id: str) -> None:
+    with _PRECISION_COMPARE_INDEX_LOCK:
+        gcs_cache_pull(_PRECISION_COMPARE_INDEX_FILE)
+        try:
+            index = json.loads(_PRECISION_COMPARE_INDEX_FILE.read_text())
+        except (OSError, ValueError):
+            index = {}
+        key = _compare_pair_index_key(model_type, key_a, key_b, column)
+        index.setdefault(key, [])
+        if job_id not in index[key]:
+            index[key].append(job_id)
+        try:
+            _PRECISION_COMPARE_INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _PRECISION_COMPARE_INDEX_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(index))
+            tmp.replace(_PRECISION_COMPARE_INDEX_FILE)
+            gcs_cache_push(_PRECISION_COMPARE_INDEX_FILE)
+        except OSError as e:
+            print(f"WARNING: could not persist precision/compare index: {type(e).__name__}: {e}")
+
+
+def _precision_jobs_for_pair(model_type: str, key_a: str, key_b: str, column: str) -> list[dict]:
+    gcs_cache_pull(_PRECISION_COMPARE_INDEX_FILE)
+    try:
+        index = json.loads(_PRECISION_COMPARE_INDEX_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    job_ids = index.get(_compare_pair_index_key(model_type, key_a, key_b, column), [])
+    out = []
+    for jid in reversed(job_ids):  # newest first
+        job = _get_precision_job(jid)
+        if job is not None:
+            out.append({
+                "job_id": jid, "status": job.get("status"), "error": job.get("error"),
+                "created_at": job.get("created_at"),
+                "segments_done": job.get("segments_done"), "segments_total": job.get("segments_total"),
+                "payload": job.get("payload"),
+            })
+    return out
+
+
+def _run_precision_job_for_segments(
+    job_id: str, dataset: str, table: str, state: str, segment_ids: list[str], api_key: str, source_context: dict,
+) -> None:
+    """Same translation as _run_precision_job above, for a run launched
+    against an explicit segment list (see run_precision_sample's own
+    `segment_ids`/`source_context` params) rather than a random draw -
+    kept as its own small function (not a parameterized merge of the two)
+    since the two call sites differ in exactly which run_precision_sample
+    kwargs they pass, matching this app's own established preference for
+    a little duplication over a shared helper with several optional
+    branches."""
+    out_root = Path(PRECISION_OUT_DIR / job_id)
+
+    def on_event(event: str, **kw) -> None:
+        if event == "preflight":
+            _update_precision_job(job_id, message=kw["message"])
+        if event == "sampling":
+            _update_precision_job(job_id, message="Looking up the selected segments...")
+        if event == "segment_done":
+            result = kw["result"]
+            _update_precision_job(
+                job_id, segments_done=kw["index"], segments_total=kw["total"],
+                current_segment_id=result.get("segment_id"), api_calls=get_api_call_counts(),
+            )
+
+    try:
+        payload = run_precision_sample(
+            project=DEFAULT_PROJECT, dataset=dataset, table=table, state=state,
+            segment_ids=segment_ids, source_context=source_context,
+            api_key=api_key, out_root=out_root, on_event=on_event, log=print,
+            # Same tuned defaults _run_precision_job uses for every other
+            # precision-sample run (see that function's own comment).
+            headings=(15,), headings_relative=True, walk_segment=True, walk_segment_spacing_m=10.0,
+        )
+    except preflight.RunPaused as e:
+        _update_precision_job(job_id, status="paused", error=str(e))
+        return
+    except (PrecisionSamplingError, StreetViewAuthError, NoUsableApiKey, preflight.PreflightError) as e:
+        _update_precision_job(job_id, status="error", error=str(e))
+        return
+    except Exception as e:
+        _update_precision_job(job_id, status="error", error=f"{type(e).__name__}: {e}")
+        return
+    _update_precision_job(job_id, status="done", payload=payload, api_calls=payload["api_calls"])
+
+
 @app.route("/", methods=["GET"])
 def hub():
     """The hub page: MooveAI's model catalog. Kept to just that - the
@@ -1592,6 +1712,7 @@ def quality_sample_mismatches():
         "points": [
             {
                 "segment_id": r.get("here_segment_id"), "lat": r.get("lat"), "lon": r.get("lon"),
+                "geom_geojson": r.get("geom_geojson"),
                 "street_name": r.get("street_name"), "functional_class": r.get("functional_class"),
                 "state": r.get("state"), "infer_value": r.get("infer_value"), "magnitude": r.get("magnitude"),
             }
@@ -2028,6 +2149,80 @@ def models_compare_map():
     if result["kind"] == "error":
         return jsonify({"error": result["bq_error"]}), 400
     return jsonify(result)
+
+
+@app.route("/models/compare/precision-check", methods=["POST"])
+def models_compare_precision_check():
+    """Launches a precision-sample ("quality checker") run against an
+    EXPLICIT list of segment ids - a Model Registry Compare report's own
+    filtered disagreements - instead of a random weighted draw (see
+    _run_precision_job_for_segments/run_precision_sample's own
+    `segment_ids` param). Real money (Street View + Vision calls per
+    segment), same as every other precision-sample run; no separate
+    confirmation step here beyond the frontend's own explicit button
+    click, matching this feature's existing posture - see
+    speed_limits_precision_sample_start: no daily $ cap on this feature,
+    just the fixed PRECISION_MAX_SAMPLE_SIZE segment-count ceiling.
+    Checks against entry_a's own archived_details_table (the same table
+    the compare report's sample rows already came from) - only offered
+    for speed_limits, since lanes has no speed-limit sign to read."""
+    data = request.get_json(silent=True) or {}
+    model_type = (data.get("model_type") or "speed_limits").strip()
+    if model_type == "lanes":
+        return jsonify({"error": "The quality checker reads posted speed-limit signs - it doesn't apply to lanes."}), 400
+
+    key_a = (data.get("key_a") or "").strip()
+    key_b = (data.get("key_b") or "").strip()
+    column = (data.get("column") or "").strip()
+    segment_ids = data.get("segment_ids") or []
+    if not isinstance(segment_ids, list) or not segment_ids:
+        return jsonify({"error": "segment_ids must be a non-empty list."}), 400
+    if len(segment_ids) > PRECISION_MAX_SAMPLE_SIZE:
+        return jsonify({"error": f"Pick at most {PRECISION_MAX_SAMPLE_SIZE} segments."}), 400
+    segment_ids = [str(s) for s in segment_ids]
+    if not key_a:
+        return jsonify({"error": "Missing key_a."}), 400
+
+    chosen, err = _resolve_models_by_keys([key_a], model_type)
+    if err:
+        return err
+    entry_a = chosen[0]
+    if not entry_a.archived_details_table:
+        return jsonify({"error": "That model has no archived details table to check against."}), 400
+    dataset_id, table_id = entry_a.archived_details_table.split(".", 1)
+
+    load_keys_file(DEFAULT_KEYS_FILE)
+    api_key = os.environ.get("GOOGLE_MAPS_API_KEY")
+    if not api_key or api_key == "your-key-here":
+        return jsonify({"error": "No usable GOOGLE_MAPS_API_KEY configured on this server."}), 500
+
+    source_context = {"origin": "compare", "model_type": model_type, "key_a": key_a, "key_b": key_b, "column": column}
+    job_id = _new_precision_job(entry_a.state, None, len(segment_ids), "explicit_ids")
+    if key_b:
+        _record_precision_job_for_pair(model_type, key_a, key_b, column, job_id)
+    thread = threading.Thread(
+        target=_run_precision_job_for_segments,
+        args=(job_id, dataset_id, table_id, entry_a.state, segment_ids, api_key, source_context),
+        daemon=True,
+    )
+    thread.start()
+    return jsonify({"job_id": job_id}), 202
+
+
+@app.route("/models/compare/precision-checks")
+def models_compare_precision_checks():
+    """Previous quality-checker runs launched from this exact compare
+    pair+column, durable across reloads/sessions - see
+    _record_precision_job_for_pair's own comment on why ("reports that
+    take substantial time should always be ... easy to retrieve right
+    next to where they are generated", explicit)."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
+    key_a = (request.args.get("key_a") or "").strip()
+    key_b = (request.args.get("key_b") or "").strip()
+    column = (request.args.get("column") or "").strip()
+    if not key_a or not key_b or not column:
+        return jsonify({"jobs": []})
+    return jsonify({"jobs": _precision_jobs_for_pair(model_type, key_a, key_b, column)})
 
 
 @app.route("/models/compare-map", methods=["GET"])

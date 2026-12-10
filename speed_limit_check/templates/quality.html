@@ -2,6 +2,17 @@
 {% block extra_head %}
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  {# Clustering (zoomed out) + real road-shape polylines, flowing-dash
+     animated, once zoomed in enough to show individual roads (explicit,
+     applied across every map in this app - same pattern
+     /models/compare-map's own differences map established). #}
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
+  <style>
+    .issue-anim-line { stroke-dasharray: 10, 8; animation: issue-dash-flow 1s linear infinite; }
+    @keyframes issue-dash-flow { to { stroke-dashoffset: -18; } }
+  </style>
 {% endblock %}
 {% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / Speed-Limits Quality</p>{% endblock %}
 {% block heading %}Speed-Limits Quality{% endblock %}
@@ -1129,6 +1140,29 @@
 (function () {
   let issueMap = null;
   let issueLayer = null;
+  let issueLineLayer = null;
+  const ISSUE_ZOOM_LINE_THRESHOLD = 14;
+  function issueLineLatLngsFromGeojson(geojsonStr) {
+    if (!geojsonStr) return null;
+    try {
+      const coords = JSON.parse(geojsonStr).coordinates;
+      if (!Array.isArray(coords) || coords.length < 2) return null;
+      return coords.map(c => [c[1], c[0]]);
+    } catch (e) {
+      return null;
+    }
+  }
+  function issueUpdateMapModeForZoom() {
+    if (!issueMap || !issueLayer || !issueLineLayer) return;
+    const showLines = issueMap.getZoom() >= ISSUE_ZOOM_LINE_THRESHOLD;
+    if (showLines) {
+      if (issueMap.hasLayer(issueLayer)) issueMap.removeLayer(issueLayer);
+      if (!issueMap.hasLayer(issueLineLayer)) issueMap.addLayer(issueLineLayer);
+    } else {
+      if (issueMap.hasLayer(issueLineLayer)) issueMap.removeLayer(issueLineLayer);
+      if (!issueMap.hasLayer(issueLayer)) issueMap.addLayer(issueLayer);
+    }
+  }
 
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1177,9 +1211,16 @@
         if (!issueMap) {
           issueMap = L.map('issue-map', { scrollWheelZoom: false });
           L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(issueMap);
-          issueLayer = L.layerGroup().addTo(issueMap);
+          // Clustering (zoomed out) + real road-shape polylines (zoomed
+          // in - see ISSUE_ZOOM_LINE_THRESHOLD) instead of small circles,
+          // same pattern /models/compare-map's own map established.
+          issueLayer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: ISSUE_ZOOM_LINE_THRESHOLD });
+          issueLineLayer = L.layerGroup();
+          issueMap.addLayer(issueLayer);
+          issueMap.on('zoomend', issueUpdateMapModeForZoom);
         }
         issueLayer.clearLayers();
+        issueLineLayer.clearLayers();
         const errColor = getComputedStyle(document.documentElement).getPropertyValue('--err').trim() || '#c62828';
         // Bigger marker = worse mismatch - a quick visual read of severity,
         // not just location. Scaled between the sample's own min/max
@@ -1195,17 +1236,27 @@
           coords.push([lat, lon]);
           const frac = maxMag > minMag ? (p.magnitude - minMag) / (maxMag - minMag) : 0.5;
           const radius = 5 + frac * 10;
-          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
           const bits = [`<strong>${escapeHtml(p.segment_id)}</strong>`];
           if (p.street_name) bits.push(escapeHtml(p.street_name));
           bits.push(`${escapeHtml(data.metric_name)}: off by ${Number(p.magnitude).toFixed(1)} mph`);
           if (typeof p.functional_class !== 'undefined' && p.functional_class !== null) bits.push(`functional class ${p.functional_class}`);
           bits.push(`<a href="https://www.google.com/maps?q=&layer=c&cbll=${lat},${lon}" target="_blank" rel="noopener">Street View</a>`);
-          marker.bindPopup(bits.join('<br>'));
+          const popupHtml = bits.join('<br>');
+
+          const marker = L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
+          marker.bindPopup(popupHtml);
           marker.addTo(issueLayer);
+
+          const latlngs = issueLineLatLngsFromGeojson(p.geom_geojson);
+          const lineShape = latlngs
+            ? L.polyline(latlngs, { color: errColor, weight: 4, opacity: 0.9, className: 'issue-anim-line' })
+            : L.circleMarker([lat, lon], { radius, color: '#fff', weight: 1, fillColor: errColor, fillOpacity: 0.7 });
+          lineShape.bindPopup(popupHtml);
+          lineShape.addTo(issueLineLayer);
         });
         setTimeout(() => issueMap.invalidateSize(), 0);
         if (coords.length) issueMap.fitBounds(coords, { padding: [24, 24], maxZoom: 15 });
+        setTimeout(issueUpdateMapModeForZoom, 50);
       })
       .catch(err => {
         btn.disabled = false;
