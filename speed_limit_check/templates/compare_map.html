@@ -347,7 +347,16 @@
     const bodyEl = document.getElementById('cmp-report-body');
     if (!pair) { bodyEl.innerHTML = '<p class="hint">No result.</p>'; return; }
 
-    reportState = { pair, column: data.column, gb: data.gb || 0, cost_usd: data.cost_usd || 0, sort: { key: 'abs_diff', dir: 'desc' } };
+    // Mutate, don't replace - reportState.keyA/keyB were already stashed
+    // by cmpRunCompare() before this fetch even started, and the
+    // server-side filter (below) needs them to re-query this exact pair.
+    reportState.pair = pair;
+    reportState.column = data.column;
+    reportState.gb = data.gb || 0;
+    reportState.cost_usd = data.cost_usd || 0;
+    reportState.sort = { key: 'abs_diff', dir: 'desc' };
+    reportState.usingServerRows = false;
+    reportState.serverRows = null;
 
     const disagreeCount = (pair.total_segments || 0) - (pair.agree_count || 0);
     const agreePct = pair.agree_pct != null ? (pair.agree_pct * 100).toFixed(1) + '%' : 'n/a';
@@ -389,7 +398,7 @@
 
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:8px;">
         <p style="font-weight:600; margin:0; font-size:0.85rem; flex:1 1 auto;">
-          Sampled disagreements (<span id="rpt-shown-count">0</span> shown, first ${sampleCount.toLocaleString()} of ${disagreeCount.toLocaleString()} total captured)
+          Sampled disagreements (<span id="rpt-shown-count">0</span> shown<span id="rpt-source-note"></span>)
         </p>
         <input type="text" id="rpt-search" placeholder="Search street/segment…" style="width:170px;" oninput="reportFilterChanged()">
         <input type="number" id="rpt-min-diff" placeholder="min |diff|" step="any" style="width:90px;" oninput="reportFilterChanged()">
@@ -397,13 +406,35 @@
         ${directionFilterHtml}
         <button type="button" class="btn-secondary" onclick="reportFiltersReset()">Reset</button>
       </div>
+
+      {# Server-side filter: re-queries the FULL disagreement set with the
+         same max-fc/min-diff/direction filters above (the client-side
+         filters immediately above only ever narrow the already-captured
+         _SAMPLE_CAP=200 sample) - reuses /models/compare/map as-is, since
+         its own row shape (segment_id/street_name/functional_class/
+         value_a/value_b/abs_diff/direction/lat/lon) already matches this
+         table's columns. Cost is quoted right next to the button, same
+         dry-run-then-maybe-run gate every other real ad-hoc query in this
+         app already uses (cheap -> runs and reports the actual cost;
+         above the $10 threshold -> an estimate + a confirm click). #}
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 8px; padding:8px; border:1px dashed var(--border); border-radius:8px;">
+        <span style="font-size:0.78rem; font-weight:600;">Server-side (full dataset, uses the filters above):</span>
+        <label style="font-size:0.78rem;">Limit <input type="number" id="rpt-server-limit" value="1000" style="width:76px;"></label>
+        <label style="font-size:0.78rem; font-weight:normal;">
+          <input type="checkbox" id="rpt-server-uncapped" onchange="document.getElementById('rpt-server-limit').disabled = this.checked"> uncapped
+        </label>
+        <button type="button" class="btn-secondary" onclick="runServerSideFilter(false)">Run with current filters</button>
+        <span id="rpt-server-cost" style="font-size:0.78rem;"></span>
+        <button type="button" class="btn-secondary" id="rpt-server-reset" style="display:none;" onclick="resetToSample()">Reset to captured sample</button>
+      </div>
+
       <div style="max-height:320px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
         <table class="model-lib-pair-table" style="font-size:0.78rem; margin:0;">
           <thead><tr id="rpt-table-head"></tr></thead>
           <tbody id="rpt-table-body"></tbody>
         </table>
       </div>
-      <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:6px 0 0;">Click a column header to sort. Filters and sort apply only to the captured sample above, not a new query - re-run Compare for a different column.</p>
+      <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:6px 0 0;">Click a column header to sort. Search/min/max/direction narrow whichever rows are currently loaded above (the captured sample, or a server-side result after "Run with current filters") - they don't re-query by themselves.</p>
       <div style="margin-top:10px;">
         <button type="button" class="btn-secondary" onclick="exportReportJson()">Download full report (JSON)</button>
         <button type="button" class="btn-secondary" onclick="exportReportCsv()">Download disagreements (CSV, filtered/sorted)</button>
@@ -430,9 +461,13 @@
     renderSampleTable();
   };
 
+  function reportBaseRows() {
+    if (reportState.usingServerRows && reportState.serverRows) return reportState.serverRows;
+    return (reportState.pair && reportState.pair.sample) || [];
+  }
+
   function reportFilteredSortedSample() {
-    const pair = reportState.pair;
-    if (!pair) return [];
+    if (!reportState.pair) return [];
     const q = (document.getElementById('rpt-search')?.value || '').trim().toLowerCase();
     const minDiffRaw = (document.getElementById('rpt-min-diff')?.value || '').trim();
     const maxFcRaw = (document.getElementById('rpt-max-fc')?.value || '').trim();
@@ -441,7 +476,7 @@
     const maxFc = maxFcRaw === '' ? null : Number(maxFcRaw);
     const dir = (dirRaw === undefined || dirRaw === '') ? null : Number(dirRaw);
 
-    let rows = (pair.sample || []).filter(r => {
+    let rows = reportBaseRows().filter(r => {
       if (q && !(`${r.segment_id} ${r.street_name || ''}`.toLowerCase().includes(q))) return false;
       if (minDiff != null && !(r.abs_diff >= minDiff)) return false;
       if (maxFc != null && !(r.functional_class != null && r.functional_class <= maxFc)) return false;
@@ -467,6 +502,17 @@
     const rows = reportFilteredSortedSample();
     const countEl = document.getElementById('rpt-shown-count');
     if (countEl) countEl.textContent = rows.length.toLocaleString();
+
+    const sourceEl = document.getElementById('rpt-source-note');
+    if (sourceEl) {
+      const pair = reportState.pair;
+      const disagreeCount = pair ? (pair.total_segments || 0) - (pair.agree_count || 0) : 0;
+      sourceEl.textContent = reportState.usingServerRows
+        ? `, server-filtered (${(reportState.serverRows || []).length.toLocaleString()} of ${disagreeCount.toLocaleString()} total fetched)`
+        : `, first ${(pair?.sample || []).length.toLocaleString()} of ${disagreeCount.toLocaleString()} total captured`;
+    }
+    const resetBtn = document.getElementById('rpt-server-reset');
+    if (resetBtn) resetBtn.style.display = reportState.usingServerRows ? 'inline-block' : 'none';
 
     const cols = SAMPLE_COLUMNS.filter(c => !c.lanesOnly || modelType === 'lanes');
     const headEl = document.getElementById('rpt-table-head');
@@ -502,9 +548,62 @@
     }).join('');
   }
 
+  window.runServerSideFilter = function (confirmed) {
+    if (!reportState.keyA || !reportState.keyB || !reportState.column) return;
+    const maxFcRaw = (document.getElementById('rpt-max-fc')?.value || '').trim();
+    const minDiffRaw = (document.getElementById('rpt-min-diff')?.value || '').trim();
+    const dirRaw = document.getElementById('rpt-direction')?.value;
+    const limitRaw = (document.getElementById('rpt-server-limit')?.value || '').trim();
+    const uncapped = document.getElementById('rpt-server-uncapped')?.checked;
+
+    const body = { key_a: reportState.keyA, key_b: reportState.keyB, column: reportState.column, model_type: modelType, confirmed };
+    if (maxFcRaw !== '') body.max_functional_class = Number(maxFcRaw);
+    if (minDiffRaw !== '') body.min_abs_diff = Number(minDiffRaw);
+    if (!uncapped) body.limit = limitRaw === '' ? 1000 : parseInt(limitRaw, 10);
+    if (modelType === 'lanes' && dirRaw !== '') body.direction = parseInt(dirRaw, 10);
+
+    const costEl = document.getElementById('rpt-server-cost');
+    costEl.textContent = confirmed ? 'Running…' : 'Estimating cost…';
+
+    fetch('/models/compare/map', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) {
+          costEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          return;
+        }
+        if (data.kind === 'cost_estimate') {
+          const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+          costEl.innerHTML = `<span class="badge warn" style="display:inline-block;">Estimated ${gbText} / ${costText} - confirm to run</span> <button type="button" class="btn-secondary" style="margin-left:6px;">Yes, run it</button>`;
+          costEl.querySelector('button').onclick = () => runServerSideFilter(true);
+          return;
+        }
+        const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
+        const truncNote = data.truncated ? ` · top ${data.row_limit.toLocaleString()} by size - more match these filters` : '';
+        costEl.innerHTML = `<span class="badge ok" style="display:inline-block;">Actual ${gbText} / ${costText} · ${(data.points || []).length.toLocaleString()} rows${truncNote}</span>`;
+        reportState.serverRows = data.points || [];
+        reportState.usingServerRows = true;
+        renderSampleTable();
+      })
+      .catch(err => {
+        costEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+      });
+  };
+
+  window.resetToSample = function () {
+    reportState.usingServerRows = false;
+    document.getElementById('rpt-server-cost').textContent = '';
+    renderSampleTable();
+  };
+
   window.exportReportJson = function () {
     if (!reportState.pair) return;
-    const payload = { column: reportState.column, gb: reportState.gb, cost_usd: reportState.cost_usd, pair: reportState.pair };
+    const payload = {
+      column: reportState.column, gb: reportState.gb, cost_usd: reportState.cost_usd, pair: reportState.pair,
+    };
+    if (reportState.usingServerRows && reportState.serverRows) payload.server_filtered_rows = reportState.serverRows;
     downloadBlob('model-registry-compare.json', JSON.stringify(payload, null, 2), 'application/json');
   };
 
@@ -523,6 +622,13 @@
     const keyB = document.getElementById('cmp-model-b').value;
     const column = document.getElementById('cmp-column').value;
     if (!keyA || !keyB || !column) return;
+
+    // Stashed before the report even starts fetching - the server-side
+    // filter (inside the report body) needs these to re-query this exact
+    // pair, and renderReportResults() mutates reportState rather than
+    // replacing it, so these survive once the report lands.
+    reportState.keyA = keyA;
+    reportState.keyB = keyB;
 
     startComparisonReport(keyA, keyB, column);
 
