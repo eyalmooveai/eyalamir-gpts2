@@ -1834,6 +1834,112 @@
   - `Dockerfile`'s `COPY` line needs `model_library.py` - same "don't
     forget the new module" mistake this file already warns about more
     than once above.
+  - **Follow-up, explicit: "the 'Compare' tab shows only a map with
+    differences. It should include a complete report."** `/models/compare-map`
+    (`compare_map.html`) only ever called the lightweight
+    `/models/compare/map` endpoint - it never ran the full aggregate
+    `/models/compare` job (histogram/agree%/avg-abs-diff/capped sample)
+    the sidebar's own modal already shows. Fixed by adding a "Report"
+    card above the map that runs that same job (clicking "Compare" -
+    renamed from "Load map" - triggers it; the map stays a separate,
+    explicit "Update" action below, since it's a different query with
+    its own cost). The report's sample table is sortable (click a column
+    header) and filterable (search/min-diff/max-fc/direction) - all
+    client-side over the already-fetched capped sample, zero extra
+    query cost - plus JSON/CSV exports.
+  - **Follow-up: "the report should be modifiable and dynamic... include
+    everything helpful in diagnosing differences... add a server-side
+    [filter], quote the cost next to the button."** The sample table's
+    own filters only ever narrowed the capped (`_SAMPLE_CAP`=200) sample.
+    A "Run with current filters" button reuses the SAME
+    `/models/compare/map` endpoint as-is (no backend change - its row
+    shape already matches the report table's columns) to re-query the
+    FULL disagreement set with those filters, swapping the table's data
+    source; "Reset to captured sample" switches back. Cost is quoted
+    right next to that button - the same dry-run-then-maybe-run gate
+    every other ad-hoc query here uses (cheap runs immediately and shows
+    the actual GB/$; above $10 shows an estimate + a confirm click, in
+    that same spot).
+  - **Follow-up, real screenshot: the picker's rows didn't match pick
+    order** (State+Column on row 1, Model A/B on row 2, even though the
+    real dependency is State -> Model A/B -> Column). Reordered to one
+    field/pair per row in actual sequence - pure markup reorder, no JS
+    change, since every control is wired by element id, not position.
+  - **Follow-up, real complaint: "the report is taking a long time (more
+    than a minute) and there's no progress seemingly."** Root cause: a
+    BigQuery job's `total_bytes_processed` (what the running-cost
+    estimate already polled) becomes known almost immediately and then
+    sits FIXED for the job's whole lifetime - so the number was correct
+    but never moved, reading as frozen on a genuinely slow nationwide
+    `calc.model_registry_compare_models` CALL. Two independent fixes,
+    both in `model_library.compare_models()`/`lane_library.compare_lanes_pairs()`
+    (identical shape in both, per their own on_event protocol parity):
+    - **Real progress, when BigQuery exposes it**: `job_progress_fraction()`
+      reads the running job's own query plan stage progress
+      (`completed_parallel_inputs`/`parallel_inputs` - the same numbers
+      BigQuery's own Cloud Console progress bar uses, confirmed via the
+      installed `google-cloud-bigquery` client's `QueryPlanEntry`/
+      `QueryJob.query_plan`), polled alongside the existing bytes check.
+      Degrades to `None` (never a fabricated number) when the plan isn't
+      populated yet - plausible for the whole lifetime of a CALL's
+      parent script job, whose real work may happen in child jobs this
+      app never sees - in which case the frontend falls back to an
+      elapsed-seconds clock (`reportRunStartedAt`/`compareRunStartedAt`)
+      as the honest "still working" signal instead.
+    - **Caching completed pair results**: archived snapshot tables don't
+      change in place, so the exact same pair+column comparison has one
+      right answer forever - `_cached_pair_result()`/`_cached_lanes_pair_result()`
+      check a `bq_cache.py`-backed cache (disk + GCS, the same mechanism
+      `fetch_quality_metrics` already uses) BEFORE submitting the
+      job/JOIN at all, keyed by both models' own `archived_details_table`
+      `modified` timestamps (not just their names) - exactly the same
+      invalidate-on-re-archive strategy `fetch_quality_metrics` already
+      uses, needed because a re-archive overwrites the SAME physical
+      table name in place (see this file's own note on
+      `model_registry_results` being append-only). A cache hit reports
+      `$0`/`0 GB` (genuinely free - no new job ran) and a new `on_event("pair_cached")`
+      lets both frontends show "cached - no new query" instead of
+      implying a fresh run. This can't make the opaque CALL procedure
+      itself run faster on a true first-time nationwide comparison - that
+      part is real data volume, not something this app's code controls -
+      but a repeat visit to the same pair+column is now instant and free.
+  - **Follow-up: "always select by default and make bold the column
+    `speed_limit_infer_mph_corrected` if available."** Threaded through
+    as `app.py`'s `preferred_compare_column` (= `quality_metrics.DEFAULT_INFER_FIELD`,
+    reused rather than a second hardcoded copy), injected globally via
+    `_inject_nav_context()` so both column pickers see it with no extra
+    plumbing - the sidebar's column pills (bolded via inline
+    `font-weight`, auto-"clicked" via `selectColumn()` when present) and
+    `/models/compare-map`'s own `<select>` (bolded `<option>`, `.value`
+    set directly). Lanes' one column (`number_of_lanes`) never matches
+    this string, so it's simply never preferred there - no model-type
+    branching needed.
+  - **Follow-up: "the map visualization is almost useless. suggest and
+    implement a better visualization that explains what's happening."**
+    (real screenshot: a nationwide comparison's thousands of overlapping
+    circleMarkers read as one solid orange blob covering the whole US, at
+    any zoom wide enough to see the country - no way to tell where
+    disagreements actually concentrate). Two complementary fixes on
+    `/models/compare-map`, not a redesign of the underlying query:
+    - **Marker clustering** (Leaflet.markercluster, loaded eagerly in
+      `extra_head` same as Leaflet itself) - `L.markerClusterGroup(...)`
+      replaces the plain `L.layerGroup()` the circleMarkers were already
+      added to; shares that same `clearLayers()`/`addTo()` API, so
+      nothing else in `renderResults()` needed to change. Groups nearby
+      points into a single numbered marker that visually scales with how
+      many points it holds, un-clustering automatically on zoom in -
+      geographic concentration becomes readable at a glance instead of a
+      uniform wash of color.
+    - **A "Where the differences concentrate" breakdown card**, below the
+      map - by functional class and by severity (|diff|) bucket, as
+      simple proportional bar lists. Computed entirely client-side
+      (`renderBreakdown()`) from the SAME points array already fetched
+      for the map - zero additional query, since `functional_class`/
+      `diff_bucket` are already on every point. A by-state breakdown was
+      considered and deliberately left out of this pass - it would need
+      a `state` column only the nationwide `US` archive table actually
+      carries (not every per-state archive), which is a real backend
+      change, not a free client-side read like the two above.
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October

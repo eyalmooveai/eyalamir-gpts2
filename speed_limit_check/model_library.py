@@ -106,12 +106,14 @@ pass over the data:
 from __future__ import annotations
 
 import dataclasses
+import json
 import time
 from typing import Optional
 
 from google.api_core.exceptions import GoogleAPICallError
 from google.cloud import bigquery
 
+import bq_cache
 from bq_sql_console import BQ_ON_DEMAND_PRICE_PER_TIB_USD, COST_CONFIRMATION_THRESHOLD_USD
 
 REGISTRY_TABLE = "calc_archive.model_registry_results"
@@ -597,6 +599,20 @@ class PairResult:
             "key_a": self.key_a, "key_b": self.key_b,
         }
 
+    @classmethod
+    def from_cached_json(cls, d: dict) -> "PairResult":
+        """Reconstructs a PairResult from its own to_json() shape, for a
+        cache hit (see _cached_pair_result below) - bytes_billed is always
+        0 here since no new BigQuery job ran for this pair; agree_pct
+        isn't stored (to_json() derives it from agree_count/total_segments
+        on the way out, so there's nothing to restore)."""
+        return cls(
+            tag_a=d["tag_a"], tag_b=d["tag_b"], total_segments=d["total_segments"],
+            agree_count=d["agree_count"], avg_abs_diff=d["avg_abs_diff"], bytes_billed=0,
+            histogram=d.get("histogram", {}), sample=d.get("sample", []),
+            key_a=d.get("key_a"), key_b=d.get("key_b"),
+        )
+
 
 @dataclasses.dataclass
 class ModelComparisonResult:
@@ -734,6 +750,79 @@ def _call_compare_pair(project: str, column: str, entry_a: ModelEntry, entry_b: 
     return _collect_compare_pair_result(job, project, column, entry_a, entry_b)
 
 
+def job_progress_fraction(job: bigquery.QueryJob) -> Optional[float]:
+    """Best-effort 0-1 progress fraction for a still-running job, from its
+    own query plan stage progress (completed_parallel_inputs/parallel_inputs
+    - the same numbers BigQuery's own Cloud Console progress bar uses),
+    confirmed live against the installed google-cloud-bigquery client.
+    `total_bytes_processed` (already polled for bytes_update - see
+    compare_models()'s docstring) becomes known almost immediately and
+    then stays FIXED for the job's whole lifetime, which is exactly why a
+    real user reported "no progress seemingly" even though the number was
+    correct - this fraction actually advances as the job works, and
+    degrades to None (never a wrong number) whenever the plan isn't
+    populated, which a CALL's parent script job may never produce if its
+    real work happens in child jobs this app never sees."""
+    try:
+        plan = job.query_plan
+    except Exception:
+        return None
+    total = sum(e.parallel_inputs or 0 for e in plan)
+    done = sum(e.completed_parallel_inputs or 0 for e in plan)
+    if not total:
+        return None
+    return min(1.0, done / total)
+
+
+def _pair_cache_key(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> Optional[str]:
+    """A cache key for one pair's comparison result, invalidated the same
+    way fetch_quality_metrics() already invalidates its own cache (see
+    bq_cache.py) - each side's own archived_details_table `modified`
+    timestamp, not just its name. Needed because that table name is
+    otherwise a stable, indefinite cache key even though the physical
+    table behind it ISN'T always immutable - a re-archive of the same
+    tag/period overwrites the same table name in place (see this file's
+    own module docstring on model_registry_results being append-only).
+    Returns None (never cache) if either table's metadata can't be read,
+    rather than caching under a key that can't actually detect a
+    re-archive."""
+    client = bigquery.Client(project=project)
+    mtimes = []
+    for table_ref in (entry_a.archived_details_table, entry_b.archived_details_table):
+        ds, tbl = table_ref.split(".", 1)
+        try:
+            mtimes.append(client.get_table(f"{project}.{ds}.{tbl}").modified.isoformat())
+        except Exception:
+            return None
+    return bq_cache.cache_key("model_compare_pair", column, entry_a.key, entry_b.key, *mtimes)
+
+
+def _cached_pair_result(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> Optional[PairResult]:
+    key = _pair_cache_key(project, column, entry_a, entry_b)
+    if key is None:
+        return None
+    path = bq_cache.CACHE_ROOT / f"{key}.json"
+    if not bq_cache.gcs_cache_pull(path):
+        return None
+    try:
+        return PairResult.from_cached_json(json.loads(path.read_text()))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, KeyError):
+        return None
+
+
+def _store_cached_pair_result(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry, pair: PairResult) -> None:
+    key = _pair_cache_key(project, column, entry_a, entry_b)
+    if key is None:
+        return
+    path = bq_cache.CACHE_ROOT / f"{key}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(pair.to_json(), default=str))
+        bq_cache.gcs_cache_push(path)
+    except OSError:
+        pass  # caching is an optimization - never fail the comparison over it
+
+
 def compare_models(
     project: str, column: str, entries: list[ModelEntry],
     log=lambda msg: None, on_event=lambda event, **kw: None,
@@ -743,14 +832,25 @@ def compare_models(
     the module docstring for why that isn't possible here), just the
     real cost of each call, summed and reported once every pair has run.
 
+    A pair whose result is already cached (see _cached_pair_result -
+    keyed by both tables' own `modified` timestamps, so a re-archive of
+    either model invalidates it automatically) skips BigQuery entirely -
+    archived snapshot tables don't change in place, so the exact same
+    pair+column comparison has exactly one right answer forever, with
+    the one caveat the cache key itself already accounts for.
+
     `on_event` reports live progress as it happens, so a caller (app.py's
     background job thread, see model_library's module docstring) can
     update a pollable status record instead of blocking a request for
     however long up to 3 sequential CALLs take:
       - "start" (pairs_total)
       - "pair_started" (index, tag_a, tag_b)
-      - "bytes_update" (index, bytes_processed) - polled from the still-
-        running job's own total_bytes_processed, repeatedly until done
+      - "pair_cached" (index) - this pair's result came from cache, no
+        BigQuery job ran for it at all
+      - "bytes_update" (index, bytes_processed, progress) - polled from
+        the still-running job's own total_bytes_processed/query plan,
+        repeatedly until done. `progress` is a 0-1 fraction (see
+        job_progress_fraction) or None when it isn't knowable yet.
       - "pair_done" (index, pair) - a completed PairResult
       - "done" (gb, cost_usd) - once every pair has run
     """
@@ -767,14 +867,21 @@ def compare_models(
         entry_a, entry_b = entries[i], entries[j]
         on_event("pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag)
         try:
-            job = _submit_compare_pair_job(project, column, entry_a, entry_b)
-            while True:
-                job.reload()
-                on_event("bytes_update", index=idx, bytes_processed=job.total_bytes_processed or 0)
-                if job.done():
-                    break
-                time.sleep(1.0)
-            pair = _collect_compare_pair_result(job, project, column, entry_a, entry_b)
+            cached = _cached_pair_result(project, column, entry_a, entry_b)
+            if cached is not None:
+                pair = cached
+                on_event("pair_cached", index=idx)
+            else:
+                job = _submit_compare_pair_job(project, column, entry_a, entry_b)
+                while True:
+                    job.reload()
+                    progress = job_progress_fraction(job)
+                    on_event("bytes_update", index=idx, bytes_processed=job.total_bytes_processed or 0, progress=progress)
+                    if job.done():
+                        break
+                    time.sleep(1.0)
+                pair = _collect_compare_pair_result(job, project, column, entry_a, entry_b)
+                _store_cached_pair_result(project, column, entry_a, entry_b, pair)
         except GoogleAPICallError as e:
             log(f"Model comparison failed on {entry_a.tag} vs {entry_b.tag}: {e}")
             return ModelComparisonResult(kind="error", bq_error=str(e))

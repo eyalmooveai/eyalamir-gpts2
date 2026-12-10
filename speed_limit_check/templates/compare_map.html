@@ -2,6 +2,18 @@
 {% block extra_head %}
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  {# Marker clustering - a nationwide comparison's own points otherwise
+     render as one solid, uninformative blob of overlapping circles at
+     any zoom level that shows the whole country (real user feedback: "the
+     map visualization is almost useless"). Clustering groups nearby
+     points into a single numbered marker that visually scales with how
+     many points it holds, so density/concentration is readable at a
+     glance, then un-clusters automatically on zoom in. Loaded eagerly
+     here, same as Leaflet itself on this page - script tags run in
+     order, so window.L already exists by the time this one executes. #}
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/MarkerCluster.Default.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.markercluster/1.5.3/leaflet.markercluster.js"></script>
 {% endblock %}
 {% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / {{ 'Lanes' if model_type == 'lanes' else 'Speed Limits' }} / Compare</p>{% endblock %}
 {% block heading %}Compare{% endblock %}
@@ -12,15 +24,9 @@
   <span class="eyebrow">Pick two models</span>
   <h3 style="margin:0 0 4px;">State, then model A and model B</h3>
   <p class="section-intro" id="cmp-picker-hint">Loading states&hellip;</p>
-  <div class="row-2">
-    <div>
-      <label for="cmp-state">State</label>
-      <select id="cmp-state"></select>
-    </div>
-    <div>
-      <label for="cmp-column">Column</label>
-      <select id="cmp-column" disabled><option value="">Pick model A and B first</option></select>
-    </div>
+  <div>
+    <label for="cmp-state">State</label>
+    <select id="cmp-state"></select>
   </div>
   <div class="row-2">
     <div>
@@ -31,6 +37,10 @@
       <label for="cmp-model-b">Model B</label>
       <select id="cmp-model-b" disabled><option value="">Pick a state first</option></select>
     </div>
+  </div>
+  <div>
+    <label for="cmp-column">Column</label>
+    <select id="cmp-column" disabled><option value="">Pick model A and B first</option></select>
   </div>
   <button type="button" id="cmp-load-btn" disabled onclick="cmpRunCompare()">Compare</button>
   <p id="cmp-picker-error" class="badge err" style="display:none; margin-top:10px;"></p>
@@ -89,6 +99,19 @@
   </div>
 </div>
 
+{# "The map visualization is almost useless" (real feedback, on a
+   nationwide comparison where thousands of overlapping circles just
+   read as a solid orange blob covering the whole country, with no way
+   to tell where disagreements actually concentrate). Clustering (above)
+   fixes legibility on the map itself; this panel is the complementary
+   fix - a quantitative answer to "what's happening," computed for free
+   from the same points already fetched for the map (no new query). #}
+<div class="card" id="cmp-breakdown-card" style="display:none;">
+  <span class="eyebrow">Where the differences concentrate</span>
+  <h3 style="margin:0 0 8px;">Breakdown of what's plotted above</h3>
+  <div id="cmp-breakdown-body"></div>
+</div>
+
 <script>
 (function () {
   const modelType = {{ model_type|tojson }};
@@ -96,6 +119,7 @@
   const initialKeyA = {{ initial_key_a|tojson }};
   const initialKeyB = {{ initial_key_b|tojson }};
   const initialColumn = {{ initial_column|tojson }};
+  const preferredColumn = {{ preferred_compare_column|tojson }};
 
   // Same discrete buckets the compare report's own histogram already
   // uses (model_library._DIFF_BUCKET_LABELS / lane_library._DIFF_BUCKET_LABELS)
@@ -219,9 +243,14 @@
         }
         const columns = data.columns || [];
         colEl.innerHTML = columns.length
-          ? columns.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('')
+          ? columns.map(c => `<option value="${escapeHtml(c)}"${c === preferredColumn ? ' style="font-weight:700;"' : ''}>${escapeHtml(c)}</option>`).join('')
           : '<option value="">No common numeric column</option>';
         colEl.disabled = columns.length === 0;
+        // Default to the headline inferred-speed column when it's on
+        // offer - same column the Quality page already treats as the
+        // default (see app.py's preferred_compare_column) - so picking A
+        // and B is usually enough to go straight to Compare.
+        if (columns.includes(preferredColumn)) colEl.value = preferredColumn;
         updateLoadButton();
         if (onDone) onDone();
       })
@@ -286,6 +315,8 @@
 
   let reportState = { pair: null, column: null, gb: 0, cost_usd: 0, sort: { key: 'abs_diff', dir: 'desc' } };
 
+  let reportRunStartedAt = null;
+
   function startComparisonReport(keyA, keyB, column) {
     const reportCard = document.getElementById('cmp-report-card');
     const statusEl = document.getElementById('cmp-report-status');
@@ -296,6 +327,7 @@
     document.getElementById('cmp-report-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
     statusEl.innerHTML = '<div class="progress-indeterminate"></div>';
     bodyEl.innerHTML = '';
+    reportRunStartedAt = Date.now();
 
     fetch('/models/compare', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -333,8 +365,26 @@
           return;
         }
         const { gbText, costText } = gbCostText(status.gb || 0, status.cost_usd || 0);
-        statusEl.innerHTML = '<div class="progress-indeterminate"></div>' +
-          `<p style="font-size:0.78rem; color:var(--muted); margin:4px 0 0;">${escapeHtml(status.current_pair_label || 'Running…')} · processed so far: ${gbText} / ${costText}</p>`;
+        const elapsedS = reportRunStartedAt ? Math.round((Date.now() - reportRunStartedAt) / 1000) : null;
+        const elapsedNote = elapsedS != null ? ` · running ${elapsedS}s` : '';
+        const cachedNote = status.current_pair_cached ? ' · <span class="badge ok" style="display:inline-block;">cached - no new query</span>' : '';
+        const pct = status.current_pair_progress;
+        // total_bytes_processed (above) becomes known almost immediately
+        // and then sits FIXED for the job's whole lifetime - which read as
+        // "frozen" on a real nationwide comparison that ran over a minute.
+        // current_pair_progress (from the running job's own query plan
+        // stage completion - see model_library.job_progress_fraction) is
+        // what actually advances; it's often None for the opaque CALL
+        // this procedure runs (its real work may happen in child jobs
+        // this app never sees), in which case the elapsed clock above is
+        // the honest signal that this is still working, not stuck.
+        const progressHtml = (pct != null)
+          ? `<div style="background:var(--border); border-radius:4px; height:8px; overflow:hidden; margin-top:6px;"><div style="background:var(--accent, #3b82f6); height:100%; width:${Math.round(pct * 100)}%; transition:width 0.3s;"></div></div>
+             <p style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${Math.round(pct * 100)}% of this pair's current stage</p>`
+          : '<div class="progress-indeterminate" style="margin-top:6px;"></div>';
+        statusEl.innerHTML =
+          `<p style="font-size:0.78rem; color:var(--muted); margin:0;">${escapeHtml(status.current_pair_label || 'Running…')}${elapsedNote}${cachedNote} · processed so far: ${gbText} / ${costText}</p>` +
+          progressHtml;
         setTimeout(() => pollReportStatus(jobId), 1200);
       })
       .catch(err => {
@@ -702,6 +752,48 @@
       });
   };
 
+  function renderBreakdown(points) {
+    const card = document.getElementById('cmp-breakdown-card');
+    if (!points.length) { card.style.display = 'none'; return; }
+    card.style.display = 'block';
+
+    const byFc = {};
+    const byBucket = {};
+    points.forEach(p => {
+      const fcKey = p.functional_class != null ? `FC ${p.functional_class}` : 'Unknown FC';
+      byFc[fcKey] = (byFc[fcKey] || 0) + 1;
+      byBucket[p.diff_bucket] = (byBucket[p.diff_bucket] || 0) + 1;
+    });
+
+    function barsHtml(counts, order) {
+      const entries = order
+        ? order.filter(k => counts[k] != null).map(k => [k, counts[k]])
+        : Object.entries(counts).sort((a, b) => b[1] - a[1]);
+      const max = Math.max(1, ...entries.map(([, c]) => c));
+      return entries.map(([label, count]) => `
+        <div style="display:flex; align-items:center; gap:8px; margin:3px 0; font-size:0.78rem;">
+          <span style="width:72px; flex-shrink:0;">${escapeHtml(label)}</span>
+          <div style="flex:1 1 auto; background:var(--border); border-radius:3px; overflow:hidden; height:10px;">
+            <div style="background:var(--accent, #3b82f6); height:100%; width:${Math.max(2, (count / max) * 100)}%;"></div>
+          </div>
+          <span style="width:60px; text-align:right; color:var(--muted);">${count.toLocaleString()}</span>
+        </div>`).join('');
+    }
+
+    document.getElementById('cmp-breakdown-body').innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; gap:28px;">
+        <div style="flex:1 1 240px; min-width:220px;">
+          <p style="font-weight:600; margin:0 0 6px; font-size:0.85rem;">By functional class (1 = major roads)</p>
+          ${barsHtml(byFc)}
+        </div>
+        <div style="flex:1 1 240px; min-width:220px;">
+          <p style="font-weight:600; margin:0 0 6px; font-size:0.85rem;">By severity (|diff| bucket)</p>
+          ${barsHtml(byBucket, LEGEND_BUCKETS[modelType])}
+        </div>
+      </div>
+      <p class="hint" style="font-size:0.7rem; color:var(--muted); margin:10px 0 0;">Based on the ${points.length.toLocaleString()} points plotted above (not a separate query) - zoom/cluster into the map itself to see WHERE these concentrate geographically.</p>`;
+  }
+
   function renderResults(data) {
     const points = data.points || [];
     const { gbText, costText } = gbCostText(data.gb, data.cost_usd);
@@ -710,6 +802,7 @@
       `${points.length.toLocaleString()} point${points.length === 1 ? '' : 's'} · ${gbText} / ${costText}${truncNote}`;
 
     const withLoc = points.filter(p => p.lat != null && p.lon != null);
+    renderBreakdown(withLoc);
     if (!withLoc.length) return;
 
     ensureLeaflet().then(() => {
@@ -718,7 +811,13 @@
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
           attribution: '&copy; OpenStreetMap contributors', maxZoom: 19,
         }).addTo(map);
-        layer = L.layerGroup().addTo(map);
+        // Marker clustering (see extra_head's own comment) - otherwise a
+        // nationwide result renders as one solid, uninformative blob of
+        // overlapping circles at any zoom wide enough to show the whole
+        // country. L.markerClusterGroup shares L.LayerGroup's own API
+        // (clearLayers(), addTo()), so nothing below this line needed to
+        // change to adopt it.
+        layer = L.markerClusterGroup({ maxClusterRadius: 50, spiderfyOnMaxZoom: true, disableClusteringAtZoom: 14 }).addTo(map);
       }
       layer.clearLayers();
 

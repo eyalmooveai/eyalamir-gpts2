@@ -56,6 +56,7 @@ second threshold)."""
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import time
 from typing import Optional
@@ -63,6 +64,7 @@ from typing import Optional
 from google.api_core.exceptions import GoogleAPICallError
 from google.cloud import bigquery
 
+import bq_cache
 from bq_sql_console import COST_CONFIRMATION_THRESHOLD_USD
 from model_library import (
     ModelComparisonResult,
@@ -70,6 +72,7 @@ from model_library import (
     PairResult,
     PeriodEntry,
     StateEntry,
+    job_progress_fraction,
     bytes_to_gb_cost,
 )
 
@@ -321,19 +324,66 @@ def _collect_lanes_pair_result(job: bigquery.QueryJob, project: str, entry_a: Mo
     )
 
 
+def _lanes_pair_cache_key(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> Optional[str]:
+    """Same invalidate-on-re-archive caching strategy as
+    model_library._pair_cache_key - see its own docstring. Lanes tables
+    are dated snapshots the same way speed-limits archives are, so the
+    same "a table name is stable but the physical table behind it isn't
+    always" caveat applies here too."""
+    client = bigquery.Client(project=project)
+    mtimes = []
+    for table_ref in (entry_a.archived_details_table, entry_b.archived_details_table):
+        ds, tbl = table_ref.split(".", 1)
+        try:
+            mtimes.append(client.get_table(f"{project}.{ds}.{tbl}").modified.isoformat())
+        except Exception:
+            return None
+    return bq_cache.cache_key("lanes_compare_pair", column, entry_a.key, entry_b.key, *mtimes)
+
+
+def _cached_lanes_pair_result(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry) -> Optional[PairResult]:
+    key = _lanes_pair_cache_key(project, column, entry_a, entry_b)
+    if key is None:
+        return None
+    path = bq_cache.CACHE_ROOT / f"{key}.json"
+    if not bq_cache.gcs_cache_pull(path):
+        return None
+    try:
+        return PairResult.from_cached_json(json.loads(path.read_text()))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError, KeyError):
+        return None
+
+
+def _store_cached_lanes_pair_result(project: str, column: str, entry_a: ModelEntry, entry_b: ModelEntry, pair: PairResult) -> None:
+    key = _lanes_pair_cache_key(project, column, entry_a, entry_b)
+    if key is None:
+        return
+    path = bq_cache.CACHE_ROOT / f"{key}.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(pair.to_json(), default=str))
+        bq_cache.gcs_cache_push(path)
+    except OSError:
+        pass  # caching is an optimization - never fail the comparison over it
+
+
 def compare_lanes_pairs(
     project: str, column: str, entries: list[ModelEntry],
     log=lambda msg: None, on_event=lambda event, **kw: None,
 ) -> ModelComparisonResult:
     """Lanes' own compare_models() equivalent - same on_event protocol
-    and ModelComparisonResult/PairResult output shape, so app.py's
+    (including "pair_cached" and bytes_update's "progress" field - see
+    model_library.compare_models()'s own docstring) and
+    ModelComparisonResult/PairResult output shape, so app.py's
     _run_compare_job and the sidebar's existing polling/rendering work
     unchanged for lanes pairs too (`column` is accepted only for that
     signature parity - it's always LANES_METRIC_COLUMN in practice,
     already enforced by list_lanes_common_columns()). Real difference
     underneath: lanes has no compare procedure to call, so this runs a
     plain JOIN per pair, polling its in-progress total_bytes_processed
-    the same way compare_models() does for a live cost estimate."""
+    the same way compare_models() does for a live cost estimate - and,
+    same as that one, checks a cache (keyed by both tables' own
+    `modified` timestamps) before ever submitting that JOIN."""
     missing = [e.label for e in entries if not e.archived_details_table]
     if missing:
         return ModelComparisonResult(kind="error", bq_error=f"No archived table for: {', '.join(missing)}.")
@@ -347,16 +397,23 @@ def compare_lanes_pairs(
     for idx, (i, j) in enumerate(pair_indices):
         entry_a, entry_b = entries[i], entries[j]
         on_event("pair_started", index=idx, tag_a=entry_a.tag, tag_b=entry_b.tag)
-        sql = _lanes_pair_join_sql(project, entry_a, entry_b)
         try:
-            job = client.query(sql)
-            while True:
-                job.reload()
-                on_event("bytes_update", index=idx, bytes_processed=job.total_bytes_processed or 0)
-                if job.done():
-                    break
-                time.sleep(1.0)
-            pair = _collect_lanes_pair_result(job, project, entry_a, entry_b)
+            cached = _cached_lanes_pair_result(project, column, entry_a, entry_b)
+            if cached is not None:
+                pair = cached
+                on_event("pair_cached", index=idx)
+            else:
+                sql = _lanes_pair_join_sql(project, entry_a, entry_b)
+                job = client.query(sql)
+                while True:
+                    job.reload()
+                    progress = job_progress_fraction(job)
+                    on_event("bytes_update", index=idx, bytes_processed=job.total_bytes_processed or 0, progress=progress)
+                    if job.done():
+                        break
+                    time.sleep(1.0)
+                pair = _collect_lanes_pair_result(job, project, entry_a, entry_b)
+                _store_cached_lanes_pair_result(project, column, entry_a, entry_b, pair)
         except GoogleAPICallError as e:
             log(f"Lanes comparison failed on {entry_a.label} vs {entry_b.label}: {e}")
             return ModelComparisonResult(kind="error", bq_error=str(e))

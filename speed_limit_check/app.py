@@ -381,6 +381,14 @@ def _inject_nav_context():
         "nav_user_color": _user_avatar_color(email),
         "current_year": datetime.now(timezone.utc).year,
         "nav_tabs": NAV_TABS[_current_nav_model_type()],
+        # Model Registry Compare's column picker (both the sidebar's pills
+        # and /models/compare-map's own <select>) default-selects and
+        # bolds this one when it's among the common columns offered - the
+        # same column the Quality page already treats as the headline
+        # inferred-speed field (see quality_metrics.DEFAULT_INFER_FIELD's
+        # own comment). Lanes' only comparable column (number_of_lanes)
+        # never matches this, so it's simply never preferred there.
+        "preferred_compare_column": DEFAULT_INFER_FIELD,
     }
 
 
@@ -686,6 +694,8 @@ def _new_compare_job() -> str:
             "pairs_done": 0,
             "current_pair_label": None,
             "current_pair_bytes_processed": 0,
+            "current_pair_progress": None,  # 0-1 fraction from the running job's own query plan, or None
+            "current_pair_cached": False,
             "bytes_so_far": 0,  # sum of COMPLETED pairs' bytes_billed only
             "pairs": [],  # completed pairs' to_json(), in order
         }
@@ -726,10 +736,15 @@ def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare
             _update_compare_job(job_id, pairs_total=kw["pairs_total"])
         elif event == "pair_started":
             _update_compare_job(
-                job_id, current_pair_label=f'{kw["tag_a"]} vs {kw["tag_b"]}', current_pair_bytes_processed=0,
+                job_id, current_pair_label=f'{kw["tag_a"]} vs {kw["tag_b"]}',
+                current_pair_bytes_processed=0, current_pair_progress=None, current_pair_cached=False,
             )
         elif event == "bytes_update":
-            _update_compare_job(job_id, current_pair_bytes_processed=kw["bytes_processed"])
+            _update_compare_job(
+                job_id, current_pair_bytes_processed=kw["bytes_processed"], current_pair_progress=kw.get("progress"),
+            )
+        elif event == "pair_cached":
+            _update_compare_job(job_id, current_pair_cached=True)
         elif event == "pair_done":
             with COMPARE_JOBS_LOCK:
                 job = COMPARE_JOBS.get(job_id)
@@ -1882,7 +1897,19 @@ def models_compare_status(job_id):
     model_library.compare_models's docstring for why that in-progress
     number is available even though a pre-flight dry-run estimate isn't),
     and every completed pair's full result (summary + histogram + capped
-    disagreement sample) as soon as it finishes, not just at the end."""
+    disagreement sample) as soon as it finishes, not just at the end.
+
+    `current_pair_progress` (0-1, or None) and `current_pair_cached` are a
+    direct answer to a real complaint - a nationwide comparison can run
+    over a minute with the byte/cost estimate above sitting completely
+    still the whole time (it's known almost immediately, then never
+    changes again), which reads as "frozen" even though it isn't. The
+    fraction comes from the running job's own query plan stage completion
+    (see model_library.job_progress_fraction) - genuinely advances over
+    time when BigQuery exposes it, None when it doesn't (never a fake
+    number). `current_pair_cached` means this exact pair+column was
+    already computed before (see compare_models's own caching) and came
+    back instantly with no new BigQuery job at all."""
     job = _get_compare_job(job_id)
     if not job:
         return jsonify({"status": "error", "error": "Unknown or expired comparison job - try again."}), 404
@@ -1893,6 +1920,8 @@ def models_compare_status(job_id):
         "column": job.get("column"),
         "pairs_total": job.get("pairs_total", 0), "pairs_done": job.get("pairs_done", 0),
         "current_pair_label": job.get("current_pair_label"),
+        "current_pair_progress": job.get("current_pair_progress"),
+        "current_pair_cached": job.get("current_pair_cached", False),
         "gb": gb, "cost_usd": cost_usd,
         "pairs": job.get("pairs", []),
     })

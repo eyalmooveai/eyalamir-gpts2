@@ -267,6 +267,7 @@
   // here needs NO branching of its own; only every fetch call's
   // querystring/body needs `model_type` appended.
   let modelType = 'speed_limits';
+  const preferredColumn = {{ preferred_compare_column|tojson }};
   // Captured at the moment Compare is clicked, not read live from
   // `modelType` - switching the picker after a compare has already run
   // must not silently reinterpret an OLD result's pairs (still visible
@@ -773,11 +774,16 @@
         const columns = data.columns || [];
         document.getElementById('mlib-column-sub').textContent = `Common to ${labels.join(', ')}`;
         document.getElementById('mlib-column-list').innerHTML = columns.map(c => `
-          <button type="button" class="model-lib-pill" data-col="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')
+          <button type="button" class="model-lib-pill" data-col="${escapeHtml(c)}"${c === preferredColumn ? ' style="font-weight:700;"' : ''}>${escapeHtml(c)}</button>`).join('')
           || '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No common numeric column across these models.</p>';
         document.querySelectorAll('#mlib-column-list .model-lib-pill').forEach(el => {
           el.addEventListener('click', () => selectColumn(el.dataset.col));
         });
+        // Default to the headline inferred-speed column when it's on
+        // offer, same as /models/compare-map's own column picker (see
+        // app.py's preferred_compare_column) - one click fewer for the
+        // comparison most people actually want.
+        if (columns.includes(preferredColumn)) selectColumn(preferredColumn);
         setStepStatus('column', 'active');
       })
       .catch(err => { document.getElementById('mlib-column-sub').textContent = `Could not load columns: ${err.message}`; });
@@ -811,6 +817,7 @@
   });
 
   let lastCompareResult = null; // the final /models/compare/status payload - what Download JSON/CSV export from
+  let compareRunStartedAt = null; // Date.now() when this run's POST /models/compare fired - see renderCompareRunning
 
   function gbCostText(gb, cost_usd) {
     const gbText = gb < 0.01 ? '<0.01 GB' : `~${gb.toFixed(gb < 1 ? 3 : 1)} GB`;
@@ -822,10 +829,25 @@
     const pairsTotal = status.pairs_total || fallbackPairsTotal;
     const pairNum = Math.min((status.pairs_done || 0) + 1, pairsTotal);
     const { gbText, costText } = gbCostText(status.gb || 0, status.cost_usd || 0);
+    const elapsedS = compareRunStartedAt ? Math.round((Date.now() - compareRunStartedAt) / 1000) : null;
+    const elapsedNote = elapsedS != null ? ` &middot; running ${elapsedS}s` : '';
+    const cachedNote = status.current_pair_cached ? ' &middot; <span class="badge ok" style="display:inline-block;">cached - no new query</span>' : '';
+    const pct = status.current_pair_progress;
+    // See compare_map.html's own identical comment: total_bytes_processed
+    // becomes known almost immediately and then sits fixed for the job's
+    // whole lifetime, which read as "frozen" on a real multi-minute
+    // nationwide comparison. current_pair_progress (the running job's own
+    // query plan stage completion) is what actually advances, when
+    // BigQuery exposes it; the elapsed clock is the fallback honest
+    // signal either way.
+    const progressHtml = (pct != null)
+      ? `<div style="background:var(--border); border-radius:4px; height:8px; overflow:hidden;"><div style="background:var(--accent, #3b82f6); height:100%; width:${Math.round(pct * 100)}%; transition:width 0.3s;"></div></div>
+         <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${Math.round(pct * 100)}% of this pair's current stage</p>`
+      : '<div class="progress-indeterminate"></div>';
     body.innerHTML = `
-      <p style="margin:0 0 6px;">Pair ${pairNum} of ${pairsTotal}${status.current_pair_label ? ` &middot; <code>${escapeHtml(status.current_pair_label)}</code>` : ''}&hellip;</p>
+      <p style="margin:0 0 6px;">Pair ${pairNum} of ${pairsTotal}${status.current_pair_label ? ` &middot; <code>${escapeHtml(status.current_pair_label)}</code>` : ''}&hellip;${elapsedNote}${cachedNote}</p>
       <p class="hint" style="font-size:0.78rem; color:var(--muted); margin:0 0 8px;">Processed so far: ${gbText} / ${costText} (running estimate - not the final cost)</p>
-      <div class="progress-indeterminate"></div>`;
+      ${progressHtml}`;
   }
 
   function csvCell(v) {
@@ -1157,6 +1179,7 @@
     // clicked on one of these results).
     compareModelType = modelType;
     const pairsTotal = chosen.keys.length * (chosen.keys.length - 1) / 2;
+    compareRunStartedAt = Date.now();
     renderCompareRunning(body, { pairs_total: pairsTotal, pairs_done: 0, gb: 0, cost_usd: 0 }, pairsTotal);
 
     // keys alone are enough now - each one already carries its own
