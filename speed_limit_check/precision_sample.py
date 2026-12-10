@@ -750,7 +750,7 @@ def _process_sampled_segment(
     walk_segment: bool, walk_segment_spacing_m: float,
     side_mode: str, side_offset_m: float, auto_side_offset: bool,
     headings: tuple[int, ...], headings_relative: bool, fov: int,
-    log=lambda msg: None,
+    log=lambda msg: None, cancel_event=None,
 ) -> dict:
     """Runs the full per-sample pipeline. First checks the sampled segment
     itself - a hit there answers for BOTH directions of travel, since this
@@ -760,9 +760,26 @@ def _process_sampled_segment(
     for why both, not one assumed "forward"), up to max_walk_back segments
     each, reporting the first sign found in each direction separately.
     Never raises for an ordinary "no sign anywhere" outcome, only for a
-    real error (the caller decides how to handle that)."""
+    real error (the caller decides how to handle that).
+
+    `cancel_event` (a threading.Event, same mechanism batch_evaluator's own
+    _worker already uses) - "always offer a stop button for any process
+    expected to be longer than 1 minute" (explicit). Checked only at the
+    very top, before any Street View/Vision spend for this segment - same
+    "don't start new paid work after cancel, but don't abort work already
+    in flight" posture _worker already has. A segment already in progress
+    when cancel fires still finishes normally; only ones that hadn't
+    started yet short-circuit."""
     seg_id = sampled_row["here_segment_id"]
     tag = f"[{i + 1}/{n}] {seg_id}"
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "segment_id": seg_id, "street_name": sampled_row.get("street_name"),
+            "functional_class": sampled_row.get("functional_class"),
+            "centroid_lat": sampled_row.get("centroid_lat"), "centroid_lon": sampled_row.get("centroid_lon"),
+            "status": "cancelled", "found_on_segment": False, "forward": None, "backward": None,
+            "ground_truth_mph": None, "note": "Cancelled before this segment started.",
+        }
     sample_out_root = out_root / safe_segment_dirname(seg_id)
 
     base_result = {
@@ -1016,6 +1033,38 @@ def _observations(results: list[dict]) -> list[dict]:
                              "segment_geojson": r.get("segment_geojson"), "matched_segment_geojson": d.get("segment_geojson")},
                 ))
     return obs
+
+
+def summarize_segment_result(r: dict) -> list[dict]:
+    """A lightweight, JSON-small summary of one segment's full result - for
+    a LIVE table that grows as a run progresses ("show the segments
+    compared and table created with ground-truth-GSV-based quality for
+    each of the tables as it evolves" - explicit), not the full result
+    dict (which carries road_sign_rows/segments_tried/geometry and can be
+    large). One row per ground truth actually found - a segment can
+    contribute 0 (no sign anywhere), 1 (found_on_segment, or just one
+    walked direction), or 2 (both directions) rows, same granularity
+    _observations() already uses for the final stats - plus one row with
+    no ground truth when none was found at all, so a live viewer can see
+    every segment attempted, not just the ones with a hit."""
+    base = {
+        "segment_id": r.get("segment_id"), "street_name": r.get("street_name"),
+        "lat": r.get("centroid_lat"), "lon": r.get("centroid_lon"),
+        "status": r.get("status"),
+        "osm": r.get("speed_limit_osm_mph"), "here": r.get("speed_limit_here_mph"),
+        "model": r.get("speed_limit_infer_mph_corrected") if r.get("speed_limit_infer_mph_corrected") is not None else r.get("speed_limit_infer_mph"),
+    }
+    rows = []
+    if r.get("found_on_segment"):
+        rows.append({**base, "direction": "both", "ground_truth_mph": r.get("ground_truth_mph")})
+    else:
+        for direction in ("forward", "backward"):
+            d = r.get(direction) or {}
+            if d.get("found"):
+                rows.append({**base, "direction": direction, "ground_truth_mph": d.get("ground_truth_mph")})
+    if not rows:
+        rows.append({**base, "direction": None, "ground_truth_mph": None})
+    return rows
 
 
 def compute_precision_stats(results: list[dict], obs: list[dict], tolerance_mph: float) -> dict:
@@ -1308,7 +1357,7 @@ def run_precision_sample(
     headings: tuple[int, ...] = DEFAULT_HEADINGS, headings_relative: bool = False, fov: int = DEFAULT_FOV,
     api_key: str, out_root: Path, resume_from: Optional[Path] = None,
     out_json_path: Optional[Path] = None, out_csv_path: Optional[Path] = None, out_observations_csv_path: Optional[Path] = None,
-    on_event=lambda event, **kw: None, log=lambda msg: None,
+    on_event=lambda event, **kw: None, log=lambda msg: None, cancel_event=None,
 ) -> dict:
     """The full pipeline (sample -> walk/check every segment -> stats ->
     write outputs -> always save to BigQuery), factored out of main() so
@@ -1348,6 +1397,17 @@ def run_precision_sample(
     arbitrary small dict (e.g. the originating compare pair's key_a/
     key_b/column) carried into `config`/the checkpoint purely for display -
     this function never interprets it.
+
+    Pass `cancel_event` (a threading.Event) to let a caller stop the run
+    early - "always offer a stop button for any process expected to be
+    longer than 1 minute" (explicit), same mechanism
+    batch_evaluator.run_batch's own _worker already uses. Checked only at
+    the top of each segment's own processing (_process_sampled_segment) -
+    a segment already being walked when cancel fires still finishes
+    normally; only ones that hadn't started yet short-circuit into a
+    cheap "cancelled" stub. Those stubs are excluded from
+    prior_results_by_id on a later resume (same as "error") so they're
+    actually retried, not silently treated as done.
 
     on_event(event, **kwargs) is called for progress reporting, same shape
     model_library.compare_models()'s own callback convention uses:
@@ -1425,7 +1485,11 @@ def run_precision_sample(
 
     if resume_from is not None:
         sampled_rows = checkpoint["sampled_rows"]
-        prior_results_by_id = {r["segment_id"]: r for r in checkpoint["results"] if r.get("status") != "error"}
+        # "error" (a real failure) and "cancelled" (never actually
+        # attempted - see _process_sampled_segment's own cancel_event
+        # short-circuit) both need to be retried on resume, never treated
+        # as a legitimate finished result.
+        prior_results_by_id = {r["segment_id"]: r for r in checkpoint["results"] if r.get("status") not in ("error", "cancelled")}
         on_event("resuming", resume_from=str(resume_checkpoint_path), already_done=len(prior_results_by_id), remaining=len(sampled_rows) - len(prior_results_by_id))
     elif segment_ids is not None:
         on_event("sampling")
@@ -1494,7 +1558,7 @@ def run_precision_sample(
                     walk_segment=walk_segment, walk_segment_spacing_m=walk_segment_spacing_m,
                     side_mode=side_mode, side_offset_m=side_offset_m, auto_side_offset=auto_side_offset,
                     headings=headings, headings_relative=headings_relative, fov=fov,
-                    log=log,
+                    log=log, cancel_event=cancel_event,
                 ): (i, row)
                 for i, row in pending
             }

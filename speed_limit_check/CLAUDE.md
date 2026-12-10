@@ -24,6 +24,57 @@
      Model Registry Compare report), persist that originating
      association too (a small durable index, not just the run itself),
      so the launching page can list its own prior runs.
+- **Standing rule, explicit: "always update intermediate results at least
+  once per minute"** for any long-running process, and **"always offer a
+  stop button for any process that is expected to be longer than 1
+  minute."** Two related but distinct requirements for every such
+  feature in this app (precision-sample/Quality Checker, the Evaluator,
+  the sign checker, and anything new), not just the one being built when
+  this was said:
+  1. **Progress that actually moves, at least every 60s** - not just a
+     byte/cost estimate that's known almost immediately and then sits
+     fixed for the whole run (confirmed real complaint - see the Model
+     Registry Compare section's own `job_progress_fraction` follow-up).
+     For a job with real per-step milestones (one sampled segment
+     finishing, one BigQuery stage completing), surface THAT as it
+     happens, not just at the very end - "break it into parts, show each
+     result" applies generally, not only to the one feature it was first
+     said about. An elapsed-time clock is an acceptable minimum fallback
+     when no finer signal exists, never a substitute for one that does.
+  2. **A real Cancel/Stop control** wired to an actual
+     `threading.Event` the work loop checks (`batch_evaluator.run_batch`'s
+     own `_worker`/`cancel_event` is the established pattern - check only
+     at the top of each unit of work, before it spends anything; don't
+     interrupt work already in flight). Not just a disabled/decorative
+     button. A cancelled run should leave a valid, resumable checkpoint
+     when this app's existing resume mechanism already applies to that
+     feature (precision-sample) - cancelling is "stop spending now," not
+     "throw away what's already done."
+- **Standing rule, explicit: "every street segment should always have a
+  link to [Street View] and [Google] Maps, and hovering above it should
+  give some information (street name, state, etc.)"**, and **"hovering
+  over labels of tables should [show] some short explanation."** Two
+  related conventions for every NEW table/map/list this app shows a
+  segment or a column label in:
+  1. Every segment reference gets BOTH a Street View link (the existing
+     no-API-key `https://www.google.com/maps?q=&layer=c&cbll=<lat>,<lon>`
+     pattern already used everywhere - see this file's own older note on
+     that) AND a plain Google Maps link/pin for the same coordinates
+     (new - not yet standard before this instruction), plus a hover
+     tooltip (a plain `title="..."` attribute is enough) giving at least
+     street name and state/functional class where known.
+  2. Every table's column headers get a hover tooltip (`title="..."`)
+     explaining what that column means - same spirit as the Quality
+     page's own per-metric `data-description` pattern, just generalized
+     to column headers, and via the simplest mechanism (a native
+     tooltip), not a new UI widget.
+  **Scope note**: applied to new/touched UI going forward (e.g. the
+  Quality Checker's own live per-segment table, see the Model Registry
+  Compare section below) - retrofitting every EXISTING table/map across
+  the whole app (Quality, Explore, the sign checker, the Evaluator,
+  Lanes, ...) to add both is a real, separate pass of its own, not
+  something to rush through inside an unrelated change. Flag it
+  explicitly rather than silently leaving it undone.
 - This app is "Archimedes", MooveAI's platform for data science on
   movement data - a window into how MooveAI's road-intelligence models
   work, their results, and their performance (not just a "quality
@@ -2083,6 +2134,59 @@
       ever launched from it, so the Compare report's own "Previous
       quality checks for this pair" list survives a reload or a new
       session - not just an in-page/JS-only memory of the current visit.
+  - **Follow-up, real feedback on all of the above**: (1) progress was
+    stuck on "Looking up the selected segments... (1 of 200)" for a long
+    time - `precision_sample.run_precision_sample()` gained a
+    `cancel_event` (threading.Event, same mechanism
+    `batch_evaluator.run_batch`'s own `_worker` already uses, checked
+    only at the top of `_process_sampled_segment` - a segment already
+    being walked still finishes) and `app.py` gained
+    `PRECISION_CANCEL_EVENTS` + `POST /speed-limits/precision-sample/<job_id>/cancel`,
+    shared by both precision-sample entry points (the Quality page's own
+    card and this Compare-launched one); a "cancelled" stub is excluded
+    from `prior_results_by_id` on resume (same as "error") so it's
+    actually retried, not treated as done. (2) "show the segments
+    compared and table created ... as it evolves" -
+    `precision_sample.summarize_segment_result()` turns one segment's
+    full result into 0-2 lightweight rows (one per ground truth actually
+    found, same granularity `_observations()` already uses, plus one
+    "no ground truth" row when none was found) - `app.py` appends these
+    to the job's own growing `segments` list on every `segment_done`
+    event, and the Compare report renders it as a live table (segment,
+    street, status, ground truth, OSM/HERE/Model) that grows on every
+    ~2s poll, not just once the whole run finishes. (3) the status line
+    also ticks an elapsed-seconds clock every poll, same "guaranteed
+    visible motion" fix the compare job's own progress bar already has.
+    (4) the panel's own wording was ambiguous ("filtered segments above" -
+    unclear against which of the two separate filter UIs on this page) -
+    reworded to name the "Sampled disagreements" table specifically and
+    added a live, auto-updating "will check N segment(s)" count so
+    there's a concrete number, not just prose, to go by.
+  - **Follow-up: "replace the names 'a' and 'b' with meaningful names...
+    the identical 'avgspeed_only' is useless in this context and should
+    be omitted when confusing (can be shown when hovering over the
+    model)."** `sideLabel(entry, otherEntry)` (compare_map.html) - when
+    both sides share the same tag (the original cross-period compare use
+    case: same tag, two periods), the SHORT display label is just
+    `state year-month` (the period is what actually distinguishes them);
+    when tags differ, the full `tag · state year-month` label is already
+    meaningful, so it's used as-is. The full label is always still
+    available via a `title=` tooltip either way. Replaces every literal
+    "A"/"B" this page showed - the report/map titles, the sample table's
+    `value_a`/`value_b` column headers, and the map's own popup text.
+    Scope note: NOT yet applied to the sidebar's own inline compare
+    modal (`_model_library_sidebar.html`), which has the identical "A"/
+    "B" wording in its own pair table and map popup - same fix, not done
+    in this pass.
+  - **Follow-up, applying this session's two new standing UI rules (see
+    this file's own opening bullets) to the new live segment table
+    specifically**: every segment row gets both a Street View link and a
+    separate plain Google Maps link (`maps/search/?api=1&query=lat,lon`),
+    plus a hover tooltip (street name) on the segment-id cell; every
+    column header in both the sample table and the new live segments
+    table gets a `title=` tooltip explaining what it means. Not yet
+    retrofitted onto the rest of this app's existing tables/maps - see
+    this file's own opening bullet for that scope note.
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October

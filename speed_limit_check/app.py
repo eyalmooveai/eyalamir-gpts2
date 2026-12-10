@@ -119,6 +119,7 @@ from precision_sample import (
     SAMPLING_METHODS,
     SamplingError as PrecisionSamplingError,
     run_precision_sample,
+    summarize_segment_result,
 )
 
 # The Archimedes hub's model catalog - "Speed Limits" and "Lanes" each have
@@ -313,6 +314,16 @@ PRECISION_JOBS: dict[str, dict] = {}
 PRECISION_JOBS_LOCK = threading.Lock()
 MAX_PRECISION_JOBS = 10  # lower than the other job stores - each one is a real-money run, not a cheap query
 PRECISION_OUT_DIR = OUT_DIR / "_precision_jobs"
+
+# "Always offer a stop button for any process expected to be longer than
+# 1 minute" (explicit, standing rule - see CLAUDE.md) - same
+# threading.Event mechanism the Evaluator's own BATCH_CANCEL_EVENTS
+# already uses (see evaluator_cancel()), just for precision-sample's own
+# job ids. In-memory only (same caveat as BATCH_CANCEL_EVENTS - can't
+# cancel a run started by an instance that's since been replaced; that
+# case is already covered by the existing "interrupted, resumable" path).
+PRECISION_CANCEL_EVENTS: dict[str, threading.Event] = {}
+PRECISION_CANCEL_EVENTS_LOCK = threading.Lock()
 
 
 def _image_url(path: Path) -> str:
@@ -853,12 +864,13 @@ def _new_precision_job(state: str, functional_class_lt: int, sample_size: int, s
     job_id = uuid.uuid4().hex
     with PRECISION_JOBS_LOCK:
         PRECISION_JOBS[job_id] = {
-            "status": "running",  # "running" | "done" | "error"
+            "status": "running",  # "running" | "done" | "cancelled" | "error"
             "error": None,
             "state": state, "functional_class_lt": functional_class_lt, "sample_size": sample_size, "sampling_method": sampling_method,
             "message": "Starting...",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "segments_done": 0, "segments_total": sample_size, "current_segment_id": None,
+            "segments": [],  # growing live table - see summarize_segment_result(); "show the segments ... as it evolves" (explicit)
             "api_calls": {"streetview": 0, "vision": 0},
             "payload": None,
             "out_root": str(PRECISION_OUT_DIR / job_id),
@@ -884,6 +896,35 @@ def _get_precision_job(job_id: str) -> dict | None:
     return _load_persisted_precision_job(job_id)
 
 
+def _register_precision_cancel_event(job_id: str) -> threading.Event:
+    """"Always offer a stop button for any process expected to be longer
+    than 1 minute" (explicit) - same threading.Event mechanism the
+    Evaluator's own BATCH_CANCEL_EVENTS already uses. Registered right
+    before run_precision_sample() starts, removed in a `finally` once it
+    returns (however it returns) so this never leaks an entry for a job
+    that's already finished."""
+    event = threading.Event()
+    with PRECISION_CANCEL_EVENTS_LOCK:
+        PRECISION_CANCEL_EVENTS[job_id] = event
+        while len(PRECISION_CANCEL_EVENTS) > MAX_PRECISION_JOBS:
+            del PRECISION_CANCEL_EVENTS[next(iter(PRECISION_CANCEL_EVENTS))]
+    return event
+
+
+def _append_precision_segment_rows(job_id: str, result: dict) -> None:
+    """Grows this job's live "segments compared so far" table - "show the
+    segments compared and table created ... as it evolves" (explicit) -
+    one write per finished segment, same cadence _update_precision_job
+    already persists at for every other field, not a new high-frequency
+    hook."""
+    rows = summarize_segment_result(result)
+    with PRECISION_JOBS_LOCK:
+        job = PRECISION_JOBS.get(job_id)
+        if job is not None:
+            job.setdefault("segments", []).extend(rows)
+            _persist_precision_job(job_id, job)
+
+
 def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt: int, sample_size: int, api_key: str, resume: bool = False, sampling_method: str = "A1") -> None:
     """Runs run_precision_sample() in a background thread, translating its
     on_event callback into updates on this job's PRECISION_JOBS record -
@@ -893,6 +934,7 @@ def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt:
     established convention batch_evaluator.py's live progress already uses
     (see this app's CLAUDE.md), not a second counting mechanism."""
     out_root = Path(PRECISION_OUT_DIR / job_id)
+    cancel_event = _register_precision_cancel_event(job_id)
 
     def on_event(event: str, **kw) -> None:
         if event == "preflight":
@@ -903,6 +945,7 @@ def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt:
             _update_precision_job(job_id, segments_done=kw["already_done"], message="Resuming from the saved checkpoint...")
         if event == "segment_done":
             result = kw["result"]
+            _append_precision_segment_rows(job_id, result)
             _update_precision_job(
                 job_id, segments_done=kw["index"], segments_total=kw["total"],
                 current_segment_id=result.get("segment_id"), api_calls=get_api_call_counts(),
@@ -912,7 +955,7 @@ def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt:
         payload = run_precision_sample(
             project=DEFAULT_PROJECT, dataset=DEFAULT_DATASET, table=table, state=state,
             functional_class_lt=functional_class_lt, sample_size=sample_size, sampling_method=sampling_method,
-            api_key=api_key, out_root=out_root, on_event=on_event, log=print,
+            api_key=api_key, out_root=out_root, on_event=on_event, log=print, cancel_event=cancel_event,
             resume_from=out_root if resume else None,
             # Tuned per real pilot runs (see precision_sample.py's own CLI
             # defaults in run_precision_sample.sh) - a single camera-forward,
@@ -929,7 +972,11 @@ def _run_precision_job(job_id: str, table: str, state: str, functional_class_lt:
     except Exception as e:
         _update_precision_job(job_id, status="error", error=f"{type(e).__name__}: {e}")
         return
-    _update_precision_job(job_id, status="done", payload=payload, api_calls=payload["api_calls"])
+    finally:
+        with PRECISION_CANCEL_EVENTS_LOCK:
+            PRECISION_CANCEL_EVENTS.pop(job_id, None)
+    final_status = "cancelled" if cancel_event.is_set() else "done"
+    _update_precision_job(job_id, status=final_status, payload=payload, api_calls=payload["api_calls"])
 
 
 # --- Precision-sample launched from a Model Registry Compare report -----
@@ -1018,6 +1065,7 @@ def _run_precision_job_for_segments(
     a little duplication over a shared helper with several optional
     branches."""
     out_root = Path(PRECISION_OUT_DIR / job_id)
+    cancel_event = _register_precision_cancel_event(job_id)
 
     def on_event(event: str, **kw) -> None:
         if event == "preflight":
@@ -1026,6 +1074,7 @@ def _run_precision_job_for_segments(
             _update_precision_job(job_id, message="Looking up the selected segments...")
         if event == "segment_done":
             result = kw["result"]
+            _append_precision_segment_rows(job_id, result)
             _update_precision_job(
                 job_id, segments_done=kw["index"], segments_total=kw["total"],
                 current_segment_id=result.get("segment_id"), api_calls=get_api_call_counts(),
@@ -1035,7 +1084,7 @@ def _run_precision_job_for_segments(
         payload = run_precision_sample(
             project=DEFAULT_PROJECT, dataset=dataset, table=table, state=state,
             segment_ids=segment_ids, source_context=source_context,
-            api_key=api_key, out_root=out_root, on_event=on_event, log=print,
+            api_key=api_key, out_root=out_root, on_event=on_event, log=print, cancel_event=cancel_event,
             # Same tuned defaults _run_precision_job uses for every other
             # precision-sample run (see that function's own comment).
             headings=(15,), headings_relative=True, walk_segment=True, walk_segment_spacing_m=10.0,
@@ -1049,7 +1098,11 @@ def _run_precision_job_for_segments(
     except Exception as e:
         _update_precision_job(job_id, status="error", error=f"{type(e).__name__}: {e}")
         return
-    _update_precision_job(job_id, status="done", payload=payload, api_calls=payload["api_calls"])
+    finally:
+        with PRECISION_CANCEL_EVENTS_LOCK:
+            PRECISION_CANCEL_EVENTS.pop(job_id, None)
+    final_status = "cancelled" if cancel_event.is_set() else "done"
+    _update_precision_job(job_id, status=final_status, payload=payload, api_calls=payload["api_calls"])
 
 
 @app.route("/", methods=["GET"])
@@ -1527,6 +1580,26 @@ def speed_limits_precision_sample_status(job_id):
     if not job:
         return jsonify({"status": "error", "error": "Unknown or expired precision-sample job."}), 404
     return jsonify(_with_sign_image_urls(job))
+
+
+@app.route("/speed-limits/precision-sample/<job_id>/cancel", methods=["POST"])
+def speed_limits_precision_sample_cancel(job_id):
+    """"Always offer a stop button for any process expected to be longer
+    than 1 minute" (explicit) - works for a precision-sample run launched
+    either from the Quality page's own card or from a Model Registry
+    Compare report (/models/compare/precision-check), since both share
+    the same PRECISION_JOBS/PRECISION_CANCEL_EVENTS store. Segments
+    already in flight when this fires still finish normally (same
+    "don't interrupt work already in flight" posture the Evaluator's own
+    cancel has) - only ones that hadn't started yet short-circuit. The
+    run still ends up resumable via the existing checkpoint/resume
+    mechanism, same as an interrupted run."""
+    with PRECISION_CANCEL_EVENTS_LOCK:
+        event = PRECISION_CANCEL_EVENTS.get(job_id)
+    if event is None:
+        return jsonify({"error": "This run isn't active in this process (already finished, or the server restarted) - nothing to cancel."}), 404
+    event.set()
+    return jsonify({"status": "cancelling"})
 
 
 @app.route("/speed-limits/precision-sample/<job_id>/<kind>")

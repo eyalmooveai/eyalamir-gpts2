@@ -159,6 +159,36 @@
     return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   }
 
+  // "Replace the names 'a' and 'b' with meaningful names... the identical
+  // 'avgspeed_only' is useless in this context and should be omitted when
+  // confusing to the user (can be shown when hovering over the model)"
+  // (explicit) - when both sides share the same tag (the original cross-
+  // period compare use case: the SAME tag, two different periods), the
+  // tag name is redundant/confusing repeated on both sides; the period
+  // is what actually tells them apart, so it becomes the short label.
+  // When the tags differ, the full label (tag+state+period) is already
+  // the meaningful name, so it's used as-is. Either way, the FULL label
+  // is still always available via a `title=` tooltip.
+  function sideLabel(entry, otherEntry) {
+    if (!entry) return '';
+    if (otherEntry && entry.tag === otherEntry.tag) {
+      return `${entry.state} ${entry.year_num}-${String(entry.month_num).padStart(2, '0')}`;
+    }
+    return entry.label || '';
+  }
+
+  function modelEntryFor(key) {
+    return allModels.find(m => m.key === key) || null;
+  }
+
+  function setMapTitle(keyA, keyB, column) {
+    const modelA = modelEntryFor(keyA), modelB = modelEntryFor(keyB);
+    const aLabel = sideLabel(modelA, modelB) || keyA, bLabel = sideLabel(modelB, modelA) || keyB;
+    const titleEl = document.getElementById('cmp-map-title');
+    titleEl.textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    titleEl.title = `${(modelA || {}).label || keyA} vs ${(modelB || {}).label || keyB}`;
+  }
+
   document.getElementById('cmp-direction-row').style.display = modelType === 'lanes' ? 'block' : 'none';
   document.getElementById('cmp-legend').innerHTML =
     '<div style="font-weight:600; margin-bottom:4px;">Abs diff' + (modelType === 'lanes' ? ' (lanes)' : '') + '</div>' +
@@ -352,14 +382,18 @@
   // sidebar's inline modal already shows; this page previously only
   // ever rendered the filtered-differences MAP below, never this. ---
 
+  // label/title for value_a/value_b are filled in dynamically per render
+  // (see renderSampleTable) - which side is "A" vs "B" is meaningless on
+  // its own; the actual model each one is carries the real distinguishing
+  // name (see sideLabel() above).
   const SAMPLE_COLUMNS = [
-    { key: 'segment_id', label: 'Segment' },
-    { key: 'direction', label: 'Dir', lanesOnly: true },
-    { key: 'street_name', label: 'Street' },
-    { key: 'functional_class', label: 'FC' },
-    { key: 'value_a', label: 'A' },
-    { key: 'value_b', label: 'B' },
-    { key: 'abs_diff', label: '|diff|' },
+    { key: 'segment_id', label: 'Segment', title: 'The HERE segment id - hover a row for a Street View/Google Maps link.' },
+    { key: 'direction', label: 'Dir', lanesOnly: true, title: 'Direction of travel (0/1) - lanes can differ per direction on the same segment.' },
+    { key: 'street_name', label: 'Street', title: 'Street name, where known.' },
+    { key: 'functional_class', label: 'FC', title: 'Functional class: 1 = major/arterial roads, 5 = minor roads.' },
+    { key: 'value_a', label: 'A', title: '' },
+    { key: 'value_b', label: 'B', title: '' },
+    { key: 'abs_diff', label: '|diff|', title: 'Absolute difference between the two models\' values for this column.' },
   ];
 
   let reportState = { pair: null, column: null, gb: 0, cost_usd: 0, sort: { key: 'abs_diff', dir: 'desc' } };
@@ -370,10 +404,12 @@
     const reportCard = document.getElementById('cmp-report-card');
     const statusEl = document.getElementById('cmp-report-status');
     const bodyEl = document.getElementById('cmp-report-body');
-    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
-    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
+    const modelA = modelEntryFor(keyA), modelB = modelEntryFor(keyB);
+    const aLabel = sideLabel(modelA, modelB) || keyA, bLabel = sideLabel(modelB, modelA) || keyB;
     reportCard.style.display = 'block';
-    document.getElementById('cmp-report-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    const titleEl = document.getElementById('cmp-report-title');
+    titleEl.textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    titleEl.title = `${(modelA || {}).label || keyA} vs ${(modelB || {}).label || keyB}`;
     statusEl.innerHTML = '<div class="progress-indeterminate"></div>';
     bodyEl.innerHTML = '';
     reportRunStartedAt = Date.now();
@@ -557,9 +593,13 @@
          Precision Sample card (no pre-flight $ estimate there either). #}
       <div style="margin:16px 0 0; padding:10px; border:1px solid var(--border); border-radius:8px;">
         <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Quality checker</p>
-        <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 8px;">Verify the CURRENTLY FILTERED segments above against real Street View signs - a true precision/recall/RMSE comparison between OSM, HERE and the Model, not just this table's own A-vs-B diff. Spends real money (Street View + Vision calls, one run per click).</p>
-        <button type="button" class="btn-secondary" onclick="runPrecisionCheck()">Send filtered segments to Quality Checker</button>
+        <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 8px;">
+          Verify the <strong>segments shown in the "Sampled disagreements" table above</strong> (after ITS OWN search/min/max/direction filters right above it - not the separate map filter panel in the Differences card below) against real Street View signs: a true precision/recall/RMSE comparison between OSM, HERE and the Model, not just this table's own A-vs-B diff.
+          Will check <strong><span id="rpt-precision-count">0</span></strong> segment(s) (capped at 500). Spends real money (Street View + Vision calls) and can take a while - one run per click.
+        </p>
+        <button type="button" class="btn-secondary" id="rpt-precision-run-btn" onclick="runPrecisionCheck()">Send filtered segments to Quality Checker</button>
         <div id="rpt-precision-status" style="margin-top:8px;"></div>
+        <div id="rpt-precision-table-wrap" style="margin-top:8px;"></div>
         <div id="rpt-precision-history" style="margin-top:10px;"></div>
       </div>`}
     `;
@@ -652,6 +692,13 @@
     const rows = reportFilteredSortedSample();
     const countEl = document.getElementById('rpt-shown-count');
     if (countEl) countEl.textContent = rows.length.toLocaleString();
+    // The Quality Checker sends exactly these rows - keep its own count
+    // in sync so there's no ambiguity about which filters apply to it
+    // (explicit: "not clear which filter is meant" - this table's own
+    // filters right above it, never the separate on-map filter panel
+    // below in the Differences card).
+    const precisionCountEl = document.getElementById('rpt-precision-count');
+    if (precisionCountEl) precisionCountEl.textContent = Math.min(rows.length, 500).toLocaleString();
 
     const sourceEl = document.getElementById('rpt-source-note');
     if (sourceEl) {
@@ -664,13 +711,21 @@
     const resetBtn = document.getElementById('rpt-server-reset');
     if (resetBtn) resetBtn.style.display = reportState.usingServerRows ? 'inline-block' : 'none';
 
+    // "A"/"B" are meaningless on their own (explicit) - the actual model
+    // each side carries is the real distinguishing name.
+    const modelA = modelEntryFor(reportState.keyA), modelB = modelEntryFor(reportState.keyB);
+    const aShort = sideLabel(modelA, modelB) || 'A', bShort = sideLabel(modelB, modelA) || 'B';
+    const colLabel = c => c.key === 'value_a' ? aShort : c.key === 'value_b' ? bShort : c.label;
+    const colTitle = c => c.key === 'value_a' ? ((modelA || {}).label || '') : c.key === 'value_b' ? ((modelB || {}).label || '') : (c.title || '');
+
     const cols = SAMPLE_COLUMNS.filter(c => !c.lanesOnly || modelType === 'lanes');
     const headEl = document.getElementById('rpt-table-head');
     if (headEl) {
       headEl.innerHTML = cols.map(c => {
         const active = reportState.sort.key === c.key;
         const arrow = active ? (reportState.sort.dir === 'desc' ? ' ↓' : ' ↑') : '';
-        return `<th style="cursor:pointer; user-select:none;" onclick="reportSetSort('${c.key}')">${escapeHtml(c.label)}${arrow}</th>`;
+        const title = colTitle(c);
+        return `<th style="cursor:pointer; user-select:none;" title="${escapeHtml(title)}" onclick="reportSetSort('${c.key}')">${escapeHtml(colLabel(c))}${arrow}</th>`;
       }).join('') + '<th>Map</th>';
     }
 
@@ -681,19 +736,24 @@
       return;
     }
     bodyEl.innerHTML = rows.map(r => {
-      const svLink = (r.lat != null && r.lon != null)
-        ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${r.lat},${r.lon}" target="_blank" rel="noopener">Street View</a>`
-        : '';
+      // Every segment: a Street View link AND a plain Google Maps link,
+      // plus a hover tooltip with street/FC (explicit standing rule - see
+      // CLAUDE.md).
+      const hasLoc = r.lat != null && r.lon != null;
+      const svLink = hasLoc ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${r.lat},${r.lon}" target="_blank" rel="noopener">Street View</a>` : '';
+      const gmapsLink = hasLoc ? `<a href="https://www.google.com/maps/search/?api=1&query=${r.lat},${r.lon}" target="_blank" rel="noopener">Map</a>` : '';
+      const links = [svLink, gmapsLink].filter(Boolean).join(' · ');
+      const segTitle = `${r.street_name || 'Unnamed road'}${r.functional_class != null ? ` · FC ${r.functional_class}` : ''}`;
       const dirCell = modelType === 'lanes' ? `<td>${r.direction != null ? r.direction : ''}</td>` : '';
       return `<tr>
-        <td>${escapeHtml(r.segment_id)}</td>
+        <td title="${escapeHtml(segTitle)}">${escapeHtml(r.segment_id)}</td>
         ${dirCell}
         <td>${escapeHtml(r.street_name || '')}</td>
         <td>${r.functional_class ?? ''}</td>
         <td>${r.value_a}</td>
         <td>${r.value_b}</td>
         <td>${r.abs_diff}</td>
-        <td>${svLink}</td>
+        <td>${links}</td>
       </tr>`;
     }).join('');
   }
@@ -778,6 +838,8 @@
   // uses), this just surfaces that history on THIS report rather than
   // only on the Quality page's own separate "previous runs" list.
 
+  let precisionCheckStartedAt = null;
+
   window.runPrecisionCheck = function () {
     const statusEl = document.getElementById('rpt-precision-status');
     if (!statusEl) return;
@@ -789,6 +851,11 @@
     const capped = ids.slice(0, 500);
     const capNote = ids.length > 500 ? `<p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 6px;">${ids.length.toLocaleString()} segments match the current filter - only the first 500 (the real cap) will be checked.</p>` : '';
     statusEl.innerHTML = capNote + '<div class="progress-indeterminate"></div>';
+    const tableWrap = document.getElementById('rpt-precision-table-wrap');
+    if (tableWrap) tableWrap.innerHTML = '';
+    precisionCheckStartedAt = Date.now();
+    const runBtn = document.getElementById('rpt-precision-run-btn');
+    if (runBtn) runBtn.disabled = true;
 
     fetch('/models/compare/precision-check', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -798,14 +865,67 @@
       .then(({ ok, data }) => {
         if (!ok || data.error) {
           statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'unknown error')}</span>`;
+          if (runBtn) runBtn.disabled = false;
           return;
         }
         pollPrecisionCheckStatus(data.job_id);
       })
       .catch(err => {
         statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`;
+        if (runBtn) runBtn.disabled = false;
       });
   };
+
+  // "Always offer a stop button for any process expected to be longer
+  // than 1 minute" (explicit) - segments already in flight still finish
+  // (same posture the Evaluator's own Cancel already has); the run stays
+  // resumable afterward via the existing checkpoint mechanism.
+  window.stopPrecisionCheck = function (jobId) {
+    const statusEl = document.getElementById('rpt-precision-status');
+    fetch(`/speed-limits/precision-sample/${jobId}/cancel`, { method: 'POST' }).catch(() => {});
+    if (statusEl) statusEl.insertAdjacentHTML('beforeend', ' <span class="hint" style="font-size:0.72rem;">Stopping&hellip; (segments already in flight still finish)</span>');
+  };
+
+  function renderPrecisionSegmentsTable(segments) {
+    const wrap = document.getElementById('rpt-precision-table-wrap');
+    if (!wrap) return;
+    if (!segments || !segments.length) { wrap.innerHTML = ''; return; }
+    const row = s => {
+      const hasLoc = s.lat != null && s.lon != null;
+      const svLink = hasLoc ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener">Street View</a>` : '';
+      const gmapsLink = hasLoc ? `<a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lon}" target="_blank" rel="noopener">Map</a>` : '';
+      const links = [svLink, gmapsLink].filter(Boolean).join(' · ');
+      const segTitle = s.street_name || 'Unnamed road';
+      const dirSuffix = s.direction ? ` (${escapeHtml(String(s.direction))})` : '';
+      return `<tr>
+        <td title="${escapeHtml(segTitle)}">${escapeHtml(s.segment_id || '')}${dirSuffix}</td>
+        <td>${escapeHtml(s.street_name || '')}</td>
+        <td>${escapeHtml(s.status || '')}</td>
+        <td>${s.ground_truth_mph != null ? s.ground_truth_mph : '—'}</td>
+        <td>${s.osm != null ? s.osm : '—'}</td>
+        <td>${s.here != null ? s.here : '—'}</td>
+        <td>${s.model != null ? s.model : '—'}</td>
+        <td>${links}</td>
+      </tr>`;
+    };
+    wrap.innerHTML = `
+      <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 4px;">Segments compared so far (${segments.length.toLocaleString()}):</p>
+      <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+        <table class="model-lib-pair-table" style="font-size:0.76rem; margin:0;">
+          <thead><tr>
+            <th title="The HERE segment id (and direction, when the ground truth came from one walked direction) - hover a row for Street View/Map links.">Segment</th>
+            <th title="Street name, where known.">Street</th>
+            <th title="Outcome of this segment's Street View check.">Status</th>
+            <th title="The real posted speed limit read from the Street View sign.">Ground truth (mph)</th>
+            <th title="OpenStreetMap's own speed limit value for this segment.">OSM</th>
+            <th title="HERE's own speed limit value for this segment.">HERE</th>
+            <th title="This app's inferred ('Model') speed limit for this segment.">Model</th>
+            <th>Links</th>
+          </tr></thead>
+          <tbody>${segments.map(row).join('')}</tbody>
+        </table>
+      </div>`;
+  }
 
   function pollPrecisionCheckStatus(jobId) {
     const statusEl = document.getElementById('rpt-precision-status');
@@ -813,25 +933,42 @@
     fetch(`/speed-limits/precision-sample/status/${jobId}`)
       .then(r => r.json())
       .then(status => {
+        if (status.segments && status.segments.length) renderPrecisionSegmentsTable(status.segments);
+
+        const runBtn = document.getElementById('rpt-precision-run-btn');
         if (status.status === 'error' || status.status === 'paused') {
           statusEl.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(status.error || status.status)}</span>`;
+          if (runBtn) runBtn.disabled = false;
           return;
         }
-        if (status.status === 'done') {
+        if (status.status === 'done' || status.status === 'cancelled') {
           renderPrecisionCheckSummary(statusEl, jobId, status);
           loadPrecisionCheckHistory();
+          if (runBtn) runBtn.disabled = false;
           return;
         }
+        // "Always update intermediate results at least once per minute"
+        // (explicit) - the elapsed clock below ticks every 2s regardless
+        // of how often a segment actually finishes, so this never reads
+        // as frozen even on a slow segment.
+        const elapsedS = precisionCheckStartedAt ? Math.round((Date.now() - precisionCheckStartedAt) / 1000) : null;
+        const elapsedNote = elapsedS != null ? ` · running ${elapsedS}s` : '';
         statusEl.innerHTML = '<div class="progress-indeterminate"></div>' +
-          `<p class="hint" style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${escapeHtml(status.message || 'Running…')} (${(status.segments_done || 0).toLocaleString()} of ${(status.segments_total || '?')} segments)</p>`;
+          `<p class="hint" style="font-size:0.72rem; color:var(--muted); margin:4px 0 0;">${escapeHtml(status.message || 'Running…')} (${(status.segments_done || 0).toLocaleString()} of ${(status.segments_total || '?')} segments)${elapsedNote}` +
+          ` <button type="button" class="btn-secondary" style="margin-left:8px; font-size:0.7rem; padding:2px 8px;" onclick="stopPrecisionCheck('${jobId}')">Stop</button></p>`;
         setTimeout(() => pollPrecisionCheckStatus(jobId), 2000);
       })
       .catch(err => { statusEl.textContent = 'Could not poll status: ' + err.message; });
   }
 
   function renderPrecisionCheckSummary(container, jobId, status) {
+    const cancelledNote = status.status === 'cancelled'
+      ? '<span class="badge warn" style="display:inline-block; margin-right:6px;">Stopped early - partial results below</span>' : '';
     const stats = status.payload && status.payload.stats;
-    if (!stats) { container.innerHTML = '<p class="hint">Done, but no stats came back.</p>'; return; }
+    if (!stats) {
+      container.innerHTML = `${cancelledNote}<p class="hint">${status.status === 'cancelled' ? 'Stopped before any segment finished.' : 'Done, but no stats came back.'}</p>`;
+      return;
+    }
     const row = (label, s) => `
       <tr>
         <td>${label}</td>
@@ -841,7 +978,7 @@
         <td>${(s.n_observations || 0).toLocaleString()}</td>
       </tr>`;
     container.innerHTML = `
-      <span class="badge ok" style="display:inline-block;">Quality check done - ${(stats.sample_size || 0).toLocaleString()} segment(s) checked via Street View</span>
+      ${cancelledNote}<span class="badge ok" style="display:inline-block;">Quality check ${status.status === 'cancelled' ? 'stopped' : 'done'} - ${(stats.sample_size || 0).toLocaleString()} segment(s) checked via Street View</span>
       <table class="model-lib-pair-table" style="font-size:0.8rem; margin-top:8px;">
         <thead><tr><th>Source</th><th>Precision (exact match)</th><th>Recall</th><th>RMSE (mph)</th><th>Observations</th></tr></thead>
         <tbody>${row('OSM', stats.osm)}${row('HERE', stats.here)}${row('Model', stats.model)}</tbody>
@@ -897,10 +1034,8 @@
     // it's ready the moment the report lands - but don't fetch map data
     // yet; "Update" (already wired to cmpLoadMap) stays the explicit,
     // cost-aware trigger for the map itself, same as before this change.
-    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
-    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
     document.getElementById('cmp-map-card').style.display = 'block';
-    document.getElementById('cmp-map-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    setMapTitle(keyA, keyB, column);
     document.getElementById('cmp-map-status').textContent = 'Set filters above and click Update to plot differences on a map.';
   };
 
@@ -923,10 +1058,8 @@
     const mapCard = document.getElementById('cmp-map-card');
     const statusEl = document.getElementById('cmp-map-status');
     const confirmEl = document.getElementById('cmp-map-confirm');
-    const aLabel = (allModels.find(m => m.key === keyA) || {}).label || keyA;
-    const bLabel = (allModels.find(m => m.key === keyB) || {}).label || keyB;
     mapCard.style.display = 'block';
-    document.getElementById('cmp-map-title').textContent = `${aLabel} vs ${bLabel} · ${column}`;
+    setMapTitle(keyA, keyB, column);
     statusEl.textContent = confirmed ? 'Running…' : 'Estimating cost…';
     confirmEl.innerHTML = '';
 
@@ -1044,14 +1177,20 @@
       const minD = Math.min(...diffs), maxD = Math.max(...diffs);
       const radiusFor = d => (minD === maxD) ? 8 : 6 + 10 * ((d - minD) / (maxD - minD));
 
+      // "A"/"B" are meaningless on their own (explicit) - the actual
+      // models being compared are the real distinguishing names.
+      const mapModelA = modelEntryFor(reportState.keyA), mapModelB = modelEntryFor(reportState.keyB);
+      const mapALabel = sideLabel(mapModelA, mapModelB) || 'A', mapBLabel = sideLabel(mapModelB, mapModelA) || 'B';
+
       withLoc.forEach(p => {
         const color = colorFor(p.diff_bucket);
         const svLink = `https://www.google.com/maps?q=&layer=c&cbll=${p.lat},${p.lon}`;
+        const gmapsLink = `https://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}`;
         const dirNote = p.direction != null ? ` · dir ${p.direction}` : '';
         const popupHtml = `
           <strong>${escapeHtml(p.street_name || p.segment_id)}</strong>${dirNote}<br>
-          FC ${p.functional_class ?? 'n/a'} · A: ${p.value_a} · B: ${p.value_b} · |diff|: ${p.abs_diff}<br>
-          <a href="${svLink}" target="_blank" rel="noopener">Street View</a>`;
+          FC ${p.functional_class ?? 'n/a'} · ${escapeHtml(mapALabel)}: ${p.value_a} · ${escapeHtml(mapBLabel)}: ${p.value_b} · |diff|: ${p.abs_diff}<br>
+          <a href="${svLink}" target="_blank" rel="noopener">Street View</a> · <a href="${gmapsLink}" target="_blank" rel="noopener">Map</a>`;
 
         const marker = L.circleMarker([p.lat, p.lon], {
           radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8,
