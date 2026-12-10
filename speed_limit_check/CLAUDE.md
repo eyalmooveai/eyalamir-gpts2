@@ -1460,6 +1460,33 @@
     clean 1:1 "this point is this road segment" the way every map above
     is) - extend this same pattern there if that's ever asked for, rather
     than inventing a second one.
+  - **Follow-up, real complaint from a screenshot: "the map segments are
+    not drawn yet. why did you not fix this?"** - a wide, regional view
+    (most of Colorado on screen) with only a handful of filtered points,
+    where the fixed zoom threshold alone correctly kept clustering active
+    (the actual zoom was nowhere near 14) but that's the wrong call here:
+    the real rule this was always meant to express is "aggregate when
+    there are TOO MANY elements to make sense of," not "aggregate below a
+    fixed zoom" - those only agree when the result set is large/dense
+    (nationwide), and diverge exactly when a filtered query returns a
+    small, spread-out set at a necessarily-wide `fitBounds()` zoom. Fixed
+    on all 4 wired-up surfaces (same constant name/reasoning in each
+    template, per the established per-template-duplication convention):
+    a `*_LINE_POINT_COUNT_CAP` (1000, same order of magnitude as this
+    app's other "small enough to just render directly" caps) - when the
+    current result set's point count is at or under that cap, real
+    polylines are shown regardless of zoom; above it, the existing
+    zoom-14/15 threshold still applies. `compare_map.html`
+    (`LINE_POINT_COUNT_CAP`/`currentPointCount`), `_model_library_sidebar.html`
+    (`MLIB_LINE_POINT_COUNT_CAP`/`map.__pointCount`, stored per map
+    instance since this template can have several pair maps open at
+    once), `quality.html` (`ISSUE_LINE_POINT_COUNT_CAP`/`issuePointCount`),
+    `explore.html` (`EXPLORE_LINE_POINT_COUNT_CAP`, threaded through as
+    `ensureMap({pointCount: ...})` since that template builds a fresh map
+    per call rather than keeping module-level state). If a future map
+    surface adopts this same cluster/line pattern, give it a point-count
+    cap too, not just a zoom threshold - a zoom-only gate will reproduce
+    this exact bug the first time someone applies a tight filter.
 
 - **Model Registry Compare sidebar - browse archived speed-limit model
   variants by state/period, then compare 2-3 of them, shown on every
@@ -2187,6 +2214,55 @@
     table gets a `title=` tooltip explaining what it means. Not yet
     retrofitted onto the rest of this app's existing tables/maps - see
     this file's own opening bullet for that scope note.
+  - **Follow-up, five more explicit asks on the live segments table all
+    at once: filter by "has a sign", compare against neighboring
+    segments, show city/state, keep the scroller where the user left it,
+    and link the table to the Differences map both ways.**
+    - **"Only rows with a speed-limit sign found" filter** - purely
+      client-side (`#rpt-precision-only-signs`, re-renders from
+      `lastPrecisionSegments`, the full unfiltered list the poll already
+      fetched) - zero extra cost, since `ground_truth_mph != null` is
+      already on every row.
+    - **"Don't pull the list back to the beginning"** - this table fully
+      rebuilds its `innerHTML` on every ~2s poll tick as new segments
+      finish, which used to reset the scrollable wrapper's `scrollTop` to
+      0 every time. `renderPrecisionSegmentsTable()` now captures
+      `#rpt-precision-scroll`'s `scrollTop` before rebuilding and restores
+      it after - a real fix for the actual complaint (no attempt at
+      "only if the user is near the bottom" heuristics - simplest fix
+      that matches "where I left it," not a stickiness model).
+    - **Neighbor segments' speed limits + city/state ("+-N")** - a new
+      `precision_sample.fetch_segment_neighbor_context()`, reusing the
+      EXACT topology walk (`_walk_chain`/`_pick_neighbor`) the sign-
+      finding walk already does, but purely to read each neighbor's own
+      osm/here/model values - no Street View/Vision spend. City/state
+      come from one more small lookup, `fetch_city_state()`, against
+      `bigquery-public-data.geo_us_boundaries.zip_codes` (confirmed live:
+      ~0.35 GB per point, the same public boundary dataset
+      `find_bad_speed_limit.build_geo_filter_sql`'s zip/county filter
+      already uses, just a point-in-polygon lookup instead of a filter).
+      **Deliberately on-demand, per row, never eager for the whole
+      batch** - a new `GET /speed-limits/precision-sample/<job_id>/segment-context`
+      route, called only when a user clicks that row's own "Context"
+      link (`togglePrecisionSegmentContext()`, cached per segment id so
+      a second click doesn't re-fetch). Needed the job record to carry
+      `table`/`dataset` (the archive dataset for a Compare-launched run
+      is NOT `DEFAULT_DATASET`) and a `results_by_id` map of the FULL
+      per-segment result (not just the lightweight
+      `summarize_segment_result()` row) so this works while the run is
+      still RUNNING, before `payload["results"]` exists - both added to
+      `_new_precision_job()`/`_append_precision_segment_rows()`.
+    - **Table <-> Differences map, both ways** - table row click
+      (`focusMapOnSegment()`) flies the Differences map (below, if
+      already loaded - a no-op otherwise, not an error) to that point and
+      drops a temporary yellow-ring highlight marker; a marker click on
+      that map (`highlightPrecisionTableRow()`, wired onto both the
+      clustered-circle and real-geometry-line layers) scrolls to and
+      briefly flashes the matching row in the live table, when that
+      segment happens to be in it. Deliberately NOT a persistent synced-
+      selection model (no stored "current segment" state) - each click is
+      its own one-shot action, simplest version of "push the list to the
+      map and vice versa" that needed no new backend data.
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October

@@ -1141,7 +1141,9 @@
   let issueMap = null;
   let issueLayer = null;
   let issueLineLayer = null;
+  let issuePointCount = 0;
   const ISSUE_ZOOM_LINE_THRESHOLD = 14;
+  const ISSUE_LINE_POINT_COUNT_CAP = 1000; // same reasoning as compare_map.html's own LINE_POINT_COUNT_CAP
   function issueLineLatLngsFromGeojson(geojsonStr) {
     if (!geojsonStr) return null;
     try {
@@ -1154,7 +1156,7 @@
   }
   function issueUpdateMapModeForZoom() {
     if (!issueMap || !issueLayer || !issueLineLayer) return;
-    const showLines = issueMap.getZoom() >= ISSUE_ZOOM_LINE_THRESHOLD;
+    const showLines = issuePointCount <= ISSUE_LINE_POINT_COUNT_CAP || issueMap.getZoom() >= ISSUE_ZOOM_LINE_THRESHOLD;
     if (showLines) {
       if (issueMap.hasLayer(issueLayer)) issueMap.removeLayer(issueLayer);
       if (!issueMap.hasLayer(issueLineLayer)) issueMap.addLayer(issueLineLayer);
@@ -1201,6 +1203,7 @@
         msgEl.textContent = points.length
           ? `Showing ${data.shown} of the worst "${data.metric_name}" offender(s)${data.shown >= data.cap ? ` (capped at ${data.cap})` : ''}, largest mismatch first.`
           : `No segments currently fail the "${data.metric_name}" condition under these filters.`;
+        issuePointCount = points.length;
         if (!points.length) return;
 
         mapEl.style.display = 'block';

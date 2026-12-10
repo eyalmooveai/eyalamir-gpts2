@@ -141,6 +141,7 @@
   // Mismatches mode needs this (opts.cluster) - Network mode already
   // always draws real lines, no point/cluster view to toggle away from.
   const EXPLORE_ZOOM_LINE_THRESHOLD = 14;
+  const EXPLORE_LINE_POINT_COUNT_CAP = 1000; // same reasoning as compare_map.html's own LINE_POINT_COUNT_CAP
   function ensureMap(opts) {
     opts = opts || {};
     mapEl.style.display = 'block';
@@ -154,7 +155,7 @@
     const lineLayer = L.layerGroup();
     map.addLayer(layer);
     function updateMode() {
-      const showLines = map.getZoom() >= EXPLORE_ZOOM_LINE_THRESHOLD;
+      const showLines = (opts.pointCount || 0) <= EXPLORE_LINE_POINT_COUNT_CAP || map.getZoom() >= EXPLORE_ZOOM_LINE_THRESHOLD;
       if (showLines) {
         if (map.hasLayer(layer)) map.removeLayer(layer);
         if (!map.hasLayer(lineLayer)) map.addLayer(lineLayer);
@@ -193,7 +194,7 @@
           : `No segments currently fail the "${metricName}" condition under these settings.`;
         if (!points.length) return;
 
-        const m = ensureMap({ cluster: true });
+        const m = ensureMap({ cluster: true, pointCount: points.length });
         if (!m) { msgEl.textContent += ' (Map library failed to load.)'; return; }
         const errColor = getComputedStyle(document.documentElement).getPropertyValue('--err').trim() || '#c62828';
         const magnitudes = points.map(p => p.magnitude).filter(x => typeof x === 'number');

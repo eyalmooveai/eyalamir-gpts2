@@ -667,6 +667,83 @@ def _walk_chain(
     return chain
 
 
+MAX_NEIGHBOR_CONTEXT_N = 10  # a Quality Checker row's "show context" is one user click, not a batch op - still worth a sane cap
+
+
+def _summarize_neighbor_chain(chain: list[dict]) -> list[dict]:
+    out = []
+    for c in chain:
+        r = c.get("_row") or {}
+        model = r.get("speed_limit_infer_mph_corrected")
+        if model is None:
+            model = r.get("speed_limit_infer_mph")
+        out.append({
+            "segment_id": c.get("here_segment_id"), "street_name": c.get("street_name"),
+            "osm": r.get("speed_limit_osm_mph"), "here": r.get("speed_limit_here_mph"), "model": model,
+        })
+    return out
+
+
+def fetch_city_state(lat: Optional[float], lon: Optional[float], *, client: Optional["bigquery.Client"] = None, project: Optional[str] = None) -> dict:
+    """City/state for one point, via the SAME public zip-code boundary table
+    this app's own zip/county filter already uses
+    (`find_bad_speed_limit.build_geo_filter_sql`) - confirmed live: ~0.35 GB
+    per lookup, well under a cent, fine for an on-demand single-segment
+    click (never run eagerly for a whole batch of segments)."""
+    if lat is None or lon is None:
+        return {"city": None, "state": None}
+    client = client or bigquery.Client(project=project)
+    query = """
+        SELECT city, state_code
+        FROM `bigquery-public-data.geo_us_boundaries.zip_codes`
+        WHERE ST_CONTAINS(zip_code_geom, ST_GEOGPOINT(@lon, @lat))
+        LIMIT 1
+    """
+    job_config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("lat", "FLOAT64", lat),
+        bigquery.ScalarQueryParameter("lon", "FLOAT64", lon),
+    ])
+    rows = list(client.query(query, job_config=job_config).result())
+    if not rows:
+        return {"city": None, "state": None}
+    return {"city": rows[0]["city"], "state": rows[0]["state_code"]}
+
+
+def fetch_segment_neighbor_context(
+    project: str, dataset: str, table: str, run_state: str, segment_id: str, row: dict, n: int, *, client: Optional["bigquery.Client"] = None,
+) -> dict:
+    """On-demand context for ONE segment in the Quality Checker's live
+    table - "enable the comparison with forward-and-backward subsequent/
+    previous segments... speed-limits on previous and subsequent road
+    segments (+-N)" (explicit). Reuses the SAME topology walk
+    (_walk_chain/_pick_neighbor) the sign-finding walk already does, but
+    purely to READ each neighbor's own osm/here/model values - no Street
+    View/Vision spend, a handful of small BigQuery calls. Only ever run
+    when a user clicks one segment's own "context" link (never eagerly
+    for a whole batch - that would be segments x BigQuery-calls-per-step,
+    real money for data most rows will never need). "next"/"previous"
+    here mean the segment's own digitized direction (successor/
+    predecessor) - a display convenience, not the driver-travel-direction
+    logic the sign-finding walk needs to get exactly right."""
+    n = max(1, min(int(n), MAX_NEIGHBOR_CONTEXT_N))
+    client = client or bigquery.Client(project=project)
+    seg_state = _segment_state(run_state, row)
+    if not seg_state:
+        return {"error": "No road topology available for this segment's state."}
+    walk_table = _lookup_table_for_segment(project, dataset, table, seg_state, run_state, client=client)
+    topo = _lookup_segment_topology(project, seg_state, [segment_id], client=client).get(segment_id)
+    if not topo:
+        return {"error": "Segment not found in this state's road-network topology."}
+    start_row = fetch_candidates_by_ids(project, dataset, walk_table, [segment_id], client=client).get(segment_id) or row
+    forward = _walk_chain(project, seg_state, topo, n, "forward", client=client, dataset=dataset, table=walk_table, start_row=start_row)
+    backward = _walk_chain(project, seg_state, topo, n, "backward", client=client, dataset=dataset, table=walk_table, start_row=start_row)
+    city_state = fetch_city_state(row.get("centroid_lat"), row.get("centroid_lon"), client=client)
+    return {
+        "city": city_state["city"], "state": city_state["state"],
+        "next": _summarize_neighbor_chain(forward), "previous": _summarize_neighbor_chain(backward),
+    }
+
+
 def _check_segment_for_sign(
     step_index: int, n: int, row, *, api_key: str, vision_client, bq_client: "bigquery.Client", project: str, sample_out_root: Path,
     walk_segment: bool, walk_segment_spacing_m: float, side_mode: str, side_offset_m: float, auto_side_offset: bool,

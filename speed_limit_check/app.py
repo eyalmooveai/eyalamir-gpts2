@@ -118,6 +118,7 @@ from precision_sample import (
     MAX_SAMPLE_SIZE as PRECISION_MAX_SAMPLE_SIZE,
     SAMPLING_METHODS,
     SamplingError as PrecisionSamplingError,
+    fetch_segment_neighbor_context,
     run_precision_sample,
     summarize_segment_result,
 )
@@ -860,17 +861,18 @@ def _load_persisted_precision_job(job_id: str) -> dict | None:
     return job
 
 
-def _new_precision_job(state: str, functional_class_lt: int, sample_size: int, sampling_method: str = "A1") -> str:
+def _new_precision_job(state: str, functional_class_lt: int, sample_size: int, sampling_method: str = "A1", table: str | None = None, dataset: str | None = None) -> str:
     job_id = uuid.uuid4().hex
     with PRECISION_JOBS_LOCK:
         PRECISION_JOBS[job_id] = {
             "status": "running",  # "running" | "done" | "cancelled" | "error"
             "error": None,
-            "state": state, "functional_class_lt": functional_class_lt, "sample_size": sample_size, "sampling_method": sampling_method,
+            "state": state, "table": table, "dataset": dataset or DEFAULT_DATASET, "functional_class_lt": functional_class_lt, "sample_size": sample_size, "sampling_method": sampling_method,
             "message": "Starting...",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "segments_done": 0, "segments_total": sample_size, "current_segment_id": None,
             "segments": [],  # growing live table - see summarize_segment_result(); "show the segments ... as it evolves" (explicit)
+            "results_by_id": {},  # full per-segment result dicts, keyed by segment_id - see the segment-context route below
             "api_calls": {"streetview": 0, "vision": 0},
             "payload": None,
             "out_root": str(PRECISION_OUT_DIR / job_id),
@@ -916,12 +918,19 @@ def _append_precision_segment_rows(job_id: str, result: dict) -> None:
     segments compared and table created ... as it evolves" (explicit) -
     one write per finished segment, same cadence _update_precision_job
     already persists at for every other field, not a new high-frequency
-    hook."""
+    hook. Also remembers the FULL result (keyed by segment_id, not just
+    the lightweight summarize_segment_result() row) - needed by the
+    on-demand "segment context" route below (neighbor speed limits,
+    city/state) while the job is still RUNNING, before the final
+    payload["results"] list exists."""
     rows = summarize_segment_result(result)
     with PRECISION_JOBS_LOCK:
         job = PRECISION_JOBS.get(job_id)
         if job is not None:
             job.setdefault("segments", []).extend(rows)
+            seg_id = result.get("segment_id")
+            if seg_id:
+                job.setdefault("results_by_id", {})[seg_id] = result
             _persist_precision_job(job_id, job)
 
 
@@ -1270,7 +1279,7 @@ def speed_limits_precision_sample_start():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    job_id = _new_precision_job(state, functional_class_lt, sample_size, sampling_method)
+    job_id = _new_precision_job(state, functional_class_lt, sample_size, sampling_method, table=table)
     thread = threading.Thread(
         target=_run_precision_job, args=(job_id, table, state, functional_class_lt, sample_size, api_key), kwargs={"sampling_method": sampling_method}, daemon=True,
     )
@@ -1580,6 +1589,48 @@ def speed_limits_precision_sample_status(job_id):
     if not job:
         return jsonify({"status": "error", "error": "Unknown or expired precision-sample job."}), 404
     return jsonify(_with_sign_image_urls(job))
+
+
+@app.route("/speed-limits/precision-sample/<job_id>/segment-context")
+def speed_limits_precision_sample_segment_context(job_id):
+    """On-demand, per-row detail for the Quality Checker's live table -
+    "enable the comparison with forward-and-backward subsequent/previous
+    segments... add information: city, state, speed-limits on previous
+    and subsequent road segments (+-N)" (explicit). Deliberately a
+    separate, user-triggered GET per segment (never computed eagerly for
+    the whole batch) - the underlying topology walk is a handful of real
+    BigQuery calls per segment (see precision_sample.fetch_segment_neighbor_context's
+    own docstring), real but small money that most rows a user is just
+    skimming will never need."""
+    job = _get_precision_job(job_id)
+    if not job:
+        return jsonify({"error": "Unknown or expired precision-sample job."}), 404
+    segment_id = (request.args.get("segment_id") or "").strip()
+    if not segment_id:
+        return jsonify({"error": "Missing segment_id."}), 400
+    row = (job.get("results_by_id") or {}).get(segment_id)
+    if row is None:
+        # The job finished (results_by_id is only populated live, during
+        # the run) - fall back to the durable final results list.
+        for r in (job.get("payload") or {}).get("results", []):
+            if r.get("segment_id") == segment_id:
+                row = r
+                break
+    if row is None:
+        return jsonify({"error": "That segment isn't part of this run (or hasn't finished yet)."}), 404
+    try:
+        n = int(request.args.get("n", 3))
+    except ValueError:
+        n = 3
+    table = job.get("table")
+    if not table:
+        return jsonify({"error": "This run has no table on record (started before this feature existed) - re-run it to get context."}), 400
+    dataset = job.get("dataset") or DEFAULT_DATASET
+    try:
+        context = fetch_segment_neighbor_context(DEFAULT_PROJECT, dataset, table, job.get("state") or "", segment_id, row, n)
+    except Exception as e:  # noqa: BLE001 - a bad/missing topology lookup shouldn't 500 the page
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+    return jsonify(context)
 
 
 @app.route("/speed-limits/precision-sample/<job_id>/cancel", methods=["POST"])
@@ -2270,7 +2321,7 @@ def models_compare_precision_check():
         return jsonify({"error": "No usable GOOGLE_MAPS_API_KEY configured on this server."}), 500
 
     source_context = {"origin": "compare", "model_type": model_type, "key_a": key_a, "key_b": key_b, "column": column}
-    job_id = _new_precision_job(entry_a.state, None, len(segment_ids), "explicit_ids")
+    job_id = _new_precision_job(entry_a.state, None, len(segment_ids), "explicit_ids", table=table_id, dataset=dataset_id)
     if key_b:
         _record_precision_job_for_pair(model_type, key_a, key_b, column, job_id)
     thread = threading.Thread(

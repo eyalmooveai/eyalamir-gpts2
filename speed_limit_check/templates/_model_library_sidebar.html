@@ -1034,6 +1034,7 @@
   }
 
   const MLIB_ZOOM_LINE_THRESHOLD = 15; // a bit tighter than the full-page map's own 14 - this canvas is much smaller
+  const MLIB_LINE_POINT_COUNT_CAP = 1000; // same reasoning as compare_map.html's own LINE_POINT_COUNT_CAP - a small, spread-out result shouldn't wait on a zoom level to show real shapes
   const MLIB_FC_WIDTH = { 1: 6, 2: 5, 3: 4, 4: 3, 5: 2 };
   const mlibWidthForFc = fc => MLIB_FC_WIDTH[fc] || 2;
 
@@ -1050,7 +1051,7 @@
 
   function mlibUpdateMapModeForZoom(map) {
     if (!map || !map.__layer || !map.__lineLayer) return;
-    const showLines = map.getZoom() >= MLIB_ZOOM_LINE_THRESHOLD;
+    const showLines = (map.__pointCount || 0) <= MLIB_LINE_POINT_COUNT_CAP || map.getZoom() >= MLIB_ZOOM_LINE_THRESHOLD;
     if (showLines) {
       if (map.hasLayer(map.__layer)) map.removeLayer(map.__layer);
       if (!map.hasLayer(map.__lineLayer)) map.addLayer(map.__lineLayer);

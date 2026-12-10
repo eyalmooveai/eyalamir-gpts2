@@ -29,6 +29,10 @@
     @keyframes cmp-dash-flow {
       to { stroke-dashoffset: -18; }
     }
+    /* "Enable pushing the list to the map below and vice versa" (explicit)
+       - a brief flash on the Quality Checker table row a map marker click
+       resolves to. */
+    .precision-row-highlight { background: #fff59d !important; transition: background 0.3s; }
   </style>
 {% endblock %}
 {% block breadcrumb %}<p class="breadcrumb"><a href="/">Archimedes</a> / {{ 'Lanes' if model_type == 'lanes' else 'Speed Limits' }} / Compare</p>{% endblock %}
@@ -199,7 +203,7 @@
       </div>`).join('');
 
   let allModels = []; // every model for the currently-selected state, from /models/all
-  let map = null, layer = null, lineLayer = null;
+  let map = null, layer = null, lineLayer = null, currentPointCount = 0;
   // Below this zoom, clustered circleMarkers (the aggregated view);  at or
   // above it, real road-shape polylines (see extra_head's own CSS for the
   // "flowing dash" animation) - "once we zoom in sufficiently to show
@@ -208,6 +212,14 @@
   // disableClusteringAtZoom already uses, so individual markers and
   // individual lines take over at exactly the same zoom step.
   const ZOOM_LINE_THRESHOLD = 14;
+  // A fixed zoom threshold alone is wrong for a small, spread-out filtered
+  // result (real complaint: "the map segments are not drawn yet" at a wide
+  // regional zoom with only a handful of points, nowhere near zoom 14) -
+  // the actual rule the user asked for is "aggregate when there are TOO
+  // MANY elements to make sense of", not "aggregate below a fixed zoom".
+  // When the current result set is small enough to render as real shapes
+  // without becoming unreadable, show lines regardless of zoom.
+  const LINE_POINT_COUNT_CAP = 1000;
   const FC_WIDTH = { 1: 7, 2: 5, 3: 4, 4: 3, 5: 2 }; // same convention lanes.html/explore.html already use
   const widthForFc = fc => FC_WIDTH[fc] || 2;
 
@@ -224,7 +236,7 @@
 
   function updateMapModeForZoom() {
     if (!map || !layer || !lineLayer) return;
-    const showLines = map.getZoom() >= ZOOM_LINE_THRESHOLD;
+    const showLines = currentPointCount <= LINE_POINT_COUNT_CAP || map.getZoom() >= ZOOM_LINE_THRESHOLD;
     if (showLines) {
       if (map.hasLayer(layer)) map.removeLayer(layer);
       if (!map.hasLayer(lineLayer)) map.addLayer(lineLayer);
@@ -599,6 +611,15 @@
         </p>
         <button type="button" class="btn-secondary" id="rpt-precision-run-btn" onclick="runPrecisionCheck()">Send filtered segments to Quality Checker</button>
         <div id="rpt-precision-status" style="margin-top:8px;"></div>
+        <div id="rpt-precision-controls" style="display:none; margin-top:8px; display:flex; flex-wrap:wrap; align-items:center; gap:14px; font-size:0.74rem;">
+          <label style="display:flex; align-items:center; gap:5px;" title="Hide rows where no Street View sign was found in either direction - keep only segments that actually have a usable ground truth.">
+            <input type="checkbox" id="rpt-precision-only-signs" onchange="renderPrecisionSegmentsTable(lastPrecisionSegments)"> Only rows with a speed-limit sign found
+          </label>
+          <label style="display:flex; align-items:center; gap:5px;" title="How many segments before/after each sampled one to show speed limits for, when you click its 'Context' link.">
+            Neighbor segments to compare (&plusmn;N):
+            <input type="number" id="rpt-precision-neighbor-n" value="3" min="1" max="10" style="width:48px;">
+          </label>
+        </div>
         <div id="rpt-precision-table-wrap" style="margin-top:8px;"></div>
         <div id="rpt-precision-history" style="margin-top:10px;"></div>
       </div>`}
@@ -839,6 +860,8 @@
   // only on the Quality page's own separate "previous runs" list.
 
   let precisionCheckStartedAt = null;
+  let lastPrecisionSegments = []; // for the "only rows with a sign" filter to re-render against without a re-poll
+  let currentPrecisionJobId = null; // which job the per-row "Context" links/fetches target
 
   window.runPrecisionCheck = function () {
     const statusEl = document.getElementById('rpt-precision-status');
@@ -853,6 +876,10 @@
     statusEl.innerHTML = capNote + '<div class="progress-indeterminate"></div>';
     const tableWrap = document.getElementById('rpt-precision-table-wrap');
     if (tableWrap) tableWrap.innerHTML = '';
+    lastPrecisionSegments = [];
+    currentPrecisionJobId = null;
+    const controlsEl = document.getElementById('rpt-precision-controls');
+    if (controlsEl) controlsEl.style.display = 'flex';
     precisionCheckStartedAt = Date.now();
     const runBtn = document.getElementById('rpt-precision-run-btn');
     if (runBtn) runBtn.disabled = true;
@@ -868,6 +895,7 @@
           if (runBtn) runBtn.disabled = false;
           return;
         }
+        currentPrecisionJobId = data.job_id;
         pollPrecisionCheckStatus(data.job_id);
       })
       .catch(err => {
@@ -886,18 +914,36 @@
     if (statusEl) statusEl.insertAdjacentHTML('beforeend', ' <span class="hint" style="font-size:0.72rem;">Stopping&hellip; (segments already in flight still finish)</span>');
   };
 
+  // "If I'm controlling the scroller, don't pull the list back to the
+  // beginning when you update" (explicit) - this table fully re-renders
+  // on every ~2s poll tick (new rows keep arriving), which used to reset
+  // scrollTop to 0 every time. Capture/restore the inner scroll
+  // container's own position across each re-render instead.
   function renderPrecisionSegmentsTable(segments) {
     const wrap = document.getElementById('rpt-precision-table-wrap');
     if (!wrap) return;
-    if (!segments || !segments.length) { wrap.innerHTML = ''; return; }
+    lastPrecisionSegments = segments || [];
+    const onlySigns = document.getElementById('rpt-precision-only-signs')?.checked;
+    const shown = onlySigns ? lastPrecisionSegments.filter(s => s.ground_truth_mph != null) : lastPrecisionSegments;
+    const scroller = document.getElementById('rpt-precision-scroll');
+    const savedScrollTop = scroller ? scroller.scrollTop : null;
+    if (!shown.length) {
+      wrap.innerHTML = onlySigns && lastPrecisionSegments.length
+        ? '<p class="hint" style="font-size:0.72rem; color:var(--muted);">No segments with a sign found yet among those compared so far.</p>'
+        : '';
+      return;
+    }
     const row = s => {
       const hasLoc = s.lat != null && s.lon != null;
-      const svLink = hasLoc ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener">Street View</a>` : '';
-      const gmapsLink = hasLoc ? `<a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lon}" target="_blank" rel="noopener">Map</a>` : '';
-      const links = [svLink, gmapsLink].filter(Boolean).join(' · ');
+      const svLink = hasLoc ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Street View</a>` : '';
+      const gmapsLink = hasLoc ? `<a href="https://www.google.com/maps/search/?api=1&query=${s.lat},${s.lon}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Map</a>` : '';
+      const ctxLink = s.segment_id ? `<a href="#" onclick="event.preventDefault(); event.stopPropagation(); togglePrecisionSegmentContext('${escapeHtml(s.segment_id)}')">Context</a>` : '';
+      const links = [svLink, gmapsLink, ctxLink].filter(Boolean).join(' · ');
       const segTitle = s.street_name || 'Unnamed road';
       const dirSuffix = s.direction ? ` (${escapeHtml(String(s.direction))})` : '';
-      return `<tr>
+      const segIdAttr = escapeHtml(s.segment_id || '');
+      const clickAttrs = hasLoc ? ` style="cursor:pointer;" title="Click to locate on the map below" onclick="focusMapOnSegment(${s.lat}, ${s.lon}, '${segIdAttr.replace(/'/g, "\\'")}')"` : '';
+      return `<tr data-seg="${segIdAttr}"${clickAttrs}>
         <td title="${escapeHtml(segTitle)}">${escapeHtml(s.segment_id || '')}${dirSuffix}</td>
         <td>${escapeHtml(s.street_name || '')}</td>
         <td>${escapeHtml(s.status || '')}</td>
@@ -906,14 +952,16 @@
         <td>${s.here != null ? s.here : '—'}</td>
         <td>${s.model != null ? s.model : '—'}</td>
         <td>${links}</td>
-      </tr>`;
+      </tr>
+      <tr id="ctx-row-${segIdAttr}" class="precision-ctx-row" style="display:none;"><td colspan="8"></td></tr>`;
     };
+    const filterNote = onlySigns ? ` (${shown.length.toLocaleString()} with a sign, of ${lastPrecisionSegments.length.toLocaleString()} compared)` : ` (${shown.length.toLocaleString()})`;
     wrap.innerHTML = `
-      <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 4px;">Segments compared so far (${segments.length.toLocaleString()}):</p>
-      <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+      <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 4px;">Segments compared so far${filterNote}:</p>
+      <div id="rpt-precision-scroll" style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
         <table class="model-lib-pair-table" style="font-size:0.76rem; margin:0;">
           <thead><tr>
-            <th title="The HERE segment id (and direction, when the ground truth came from one walked direction) - hover a row for Street View/Map links.">Segment</th>
+            <th title="The HERE segment id (and direction, when the ground truth came from one walked direction) - click a row to locate it on the map below, or 'Context' for neighboring segments' speed limits.">Segment</th>
             <th title="Street name, where known.">Street</th>
             <th title="Outcome of this segment's Street View check.">Status</th>
             <th title="The real posted speed limit read from the Street View sign.">Ground truth (mph)</th>
@@ -922,10 +970,76 @@
             <th title="This app's inferred ('Model') speed limit for this segment.">Model</th>
             <th>Links</th>
           </tr></thead>
-          <tbody>${segments.map(row).join('')}</tbody>
+          <tbody>${shown.map(row).join('')}</tbody>
         </table>
       </div>`;
+    const newScroller = document.getElementById('rpt-precision-scroll');
+    if (newScroller && savedScrollTop != null) newScroller.scrollTop = savedScrollTop;
   }
+
+  // "Enable the comparison with forward-and-backward subsequent/previous
+  // segments... add information: city, state, speed-limits on previous
+  // and subsequent road segments (+-N)" (explicit) - fetched on demand,
+  // per row, never for the whole batch (see the backend route's own
+  // docstring for why).
+  const precisionContextCache = {};
+  window.togglePrecisionSegmentContext = function (segmentId) {
+    const ctxRow = document.getElementById(`ctx-row-${segmentId}`);
+    if (!ctxRow) return;
+    if (ctxRow.style.display !== 'none') { ctxRow.style.display = 'none'; return; }
+    ctxRow.style.display = '';
+    const cell = ctxRow.querySelector('td');
+    if (precisionContextCache[segmentId]) {
+      cell.innerHTML = precisionContextCache[segmentId];
+      return;
+    }
+    if (!currentPrecisionJobId) { cell.textContent = 'No active run to look this up against.'; return; }
+    cell.innerHTML = '<span class="hint" style="font-size:0.72rem;">Loading neighbor context&hellip;</span>';
+    const n = parseInt(document.getElementById('rpt-precision-neighbor-n')?.value, 10) || 3;
+    fetch(`/speed-limits/precision-sample/${currentPrecisionJobId}/segment-context?segment_id=${encodeURIComponent(segmentId)}&n=${n}`)
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) { cell.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(data.error || 'lookup failed')}</span>`; return; }
+        const neighborRow = (label, s) => `<tr><td>${escapeHtml(label)}</td><td title="${escapeHtml(s.street_name || '')}">${escapeHtml(s.segment_id || '')}</td><td>${escapeHtml(s.street_name || '')}</td><td>${s.osm ?? '—'}</td><td>${s.here ?? '—'}</td><td>${s.model ?? '—'}</td></tr>`;
+        const prevRows = (data.previous || []).map((s, i) => neighborRow(`-${i + 1}`, s)).join('');
+        const nextRows = (data.next || []).map((s, i) => neighborRow(`+${i + 1}`, s)).join('');
+        const locNote = [data.city, data.state].filter(Boolean).join(', ') || 'unknown';
+        const html = `<div style="padding:6px 4px; font-size:0.74rem;">
+          <p style="margin:0 0 4px;"><strong>City/state:</strong> ${escapeHtml(locNote)}</p>
+          <table class="model-lib-pair-table" style="font-size:0.72rem; margin:0;">
+            <thead><tr><th title="Position relative to the sampled segment, in its own digitized direction.">Pos.</th><th>Segment</th><th>Street</th><th>OSM</th><th>HERE</th><th>Model</th></tr></thead>
+            <tbody>${prevRows}<tr><td colspan="6" style="text-align:center; color:var(--muted);">(sampled segment)</td></tr>${nextRows}</tbody>
+          </table>
+        </div>`;
+        precisionContextCache[segmentId] = html;
+        cell.innerHTML = html;
+      })
+      .catch(err => { cell.innerHTML = `<span class="badge err" style="display:inline-block;">${escapeHtml(err.message)}</span>`; });
+  };
+
+  // "Enable pushing the list to the map below and vice versa" (explicit).
+  // Table -> map: pan/zoom the Differences map (below, if already loaded)
+  // to this segment and drop a temporary highlight marker.
+  let precisionHighlightMarker = null;
+  window.focusMapOnSegment = function (lat, lon, segmentId) {
+    if (lat == null || lon == null || !map) return;
+    document.getElementById('cmp-map-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    map.flyTo([lat, lon], Math.max(map.getZoom() || 0, 16));
+    if (precisionHighlightMarker) map.removeLayer(precisionHighlightMarker);
+    precisionHighlightMarker = L.circleMarker([lat, lon], { radius: 14, color: '#ffeb3b', weight: 3, fillOpacity: 0 }).addTo(map);
+    if (segmentId) precisionHighlightMarker.bindPopup(escapeHtml(segmentId)).openPopup();
+  };
+  // Map -> table: a marker click (wired in renderResults() below) calls
+  // this with the point's own segment_id.
+  window.highlightPrecisionTableRow = function (segmentId) {
+    const wrap = document.getElementById('rpt-precision-table-wrap');
+    if (!wrap || !segmentId) return;
+    const row = Array.from(wrap.querySelectorAll('tr[data-seg]')).find(tr => tr.dataset.seg === segmentId);
+    if (!row) return;
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.classList.add('precision-row-highlight');
+    setTimeout(() => row.classList.remove('precision-row-highlight'), 2000);
+  };
 
   function pollPrecisionCheckStatus(jobId) {
     const statusEl = document.getElementById('rpt-precision-status');
@@ -1147,6 +1261,7 @@
 
     const withLoc = points.filter(p => p.lat != null && p.lon != null);
     renderBreakdown(withLoc);
+    currentPointCount = withLoc.length;
     if (!withLoc.length) return;
 
     ensureLeaflet().then(() => {
@@ -1196,6 +1311,11 @@
           radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8,
         });
         marker.bindPopup(popupHtml);
+        // "Enable pushing the list to the map below and vice versa"
+        // (explicit) - a marker click also tries to highlight this
+        // segment's row in the Quality Checker's own live table, when
+        // one is currently showing it (a no-op otherwise).
+        if (p.segment_id) marker.on('click', () => window.highlightPrecisionTableRow?.(p.segment_id));
         marker.addTo(layer);
 
         // Real road shape for the zoomed-in view - "you have the full
@@ -1208,6 +1328,7 @@
           ? L.polyline(latlngs, { color, weight: widthForFc(p.functional_class), opacity: 0.9, className: 'cmp-anim-line' })
           : L.circleMarker([p.lat, p.lon], { radius: radiusFor(p.abs_diff), color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.8 });
         lineShape.bindPopup(popupHtml);
+        if (p.segment_id) lineShape.on('click', () => window.highlightPrecisionTableRow?.(p.segment_id));
         lineShape.addTo(lineLayer);
       });
       setTimeout(() => map.invalidateSize(), 0);
