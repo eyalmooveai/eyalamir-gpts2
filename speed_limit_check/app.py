@@ -731,7 +731,7 @@ def _get_compare_job(job_id: str) -> dict | None:
         return dict(job) if job else None
 
 
-def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare_models) -> None:
+def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare_models, model_type: str = "speed_limits") -> None:
     """Runs compare_fn() (model_library.compare_models by default, or
     lane_library.compare_lanes_pairs for a lanes comparison - see
     /models/compare's own model_type dispatch) in a background thread,
@@ -815,6 +815,11 @@ def _run_compare_job(job_id: str, column: str, entries: list, compare_fn=compare
     # an on_event call were ever missed, rather than depending on two
     # mechanisms agreeing.
     _update_compare_job(job_id, status="done", pairs=[p.to_json() for p in result.pairs])
+    for pair in result.pairs:
+        try:
+            _record_compare_history(model_type, column, pair)
+        except Exception as e:  # noqa: BLE001 - never fail a finished comparison over its own history record
+            print(f"WARNING: could not record compare history: {type(e).__name__}: {e}")
 
 
 def _precision_job_file(job_id: str) -> Path:
@@ -1062,6 +1067,69 @@ def _precision_jobs_for_pair(model_type: str, key_a: str, key_b: str, column: st
                 "payload": job.get("payload"),
             })
     return out
+
+
+_COMPARE_HISTORY_INDEX_FILE = PRECISION_OUT_DIR.parent / "_compare_history_index.json"
+_COMPARE_HISTORY_INDEX_LOCK = threading.Lock()
+MAX_COMPARE_HISTORY_PER_PAIR = 20
+
+
+def _compare_history_pair_key(model_type: str, key_a: str, key_b: str) -> str:
+    # Order-independent (A-vs-B and B-vs-A are the same pair) - the UNION
+    # across every column ever compared for this exact pair, not scoped
+    # to one column, since that's what "include list of past comparisons
+    # ... for all those comparing the same pair of tables" (explicit)
+    # asks for.
+    return f"{model_type}:{'|'.join(sorted([key_a, key_b]))}"
+
+
+def _record_compare_history(model_type: str, column: str, pair) -> None:
+    """Durably records one completed pair comparison (a model_library/
+    lane_library PairResult) into the "past comparisons for this pair"
+    list - "I don't need to ask for a new comparison to get that list"
+    (explicit): the Compare page's own top card reads this list on
+    arrival, before any Compare button is ever clicked. Mirrors
+    _record_precision_job_for_pair's own disk+GCS pattern (this app's
+    established convention), just keyed by pair alone (not pair+column -
+    see _compare_history_pair_key). Called once per PAIR in a compare
+    job's result (a 2-3 model selection produces more than one pair)."""
+    if not pair.key_a or not pair.key_b:
+        return
+    gb, cost_usd = bytes_to_gb_cost(pair.bytes_billed)
+    entry = {
+        "column": column, "completed_at": datetime.now(timezone.utc).isoformat(),
+        "total_segments": pair.total_segments, "agree_count": pair.agree_count,
+        "agree_pct": (pair.agree_count / pair.total_segments) if pair.total_segments else None,
+        "avg_abs_diff": pair.avg_abs_diff, "gb": gb, "cost_usd": cost_usd,
+        "key_a": pair.key_a, "key_b": pair.key_b,
+    }
+    with _COMPARE_HISTORY_INDEX_LOCK:
+        gcs_cache_pull(_COMPARE_HISTORY_INDEX_FILE)
+        try:
+            index = json.loads(_COMPARE_HISTORY_INDEX_FILE.read_text())
+        except (OSError, ValueError):
+            index = {}
+        key = _compare_history_pair_key(model_type, pair.key_a, pair.key_b)
+        entries = index.setdefault(key, [])
+        entries.insert(0, entry)
+        del entries[MAX_COMPARE_HISTORY_PER_PAIR:]
+        try:
+            _COMPARE_HISTORY_INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _COMPARE_HISTORY_INDEX_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(index))
+            tmp.replace(_COMPARE_HISTORY_INDEX_FILE)
+            gcs_cache_push(_COMPARE_HISTORY_INDEX_FILE)
+        except OSError as e:
+            print(f"WARNING: could not persist compare history index: {type(e).__name__}: {e}")
+
+
+def _compare_history_for_pair(model_type: str, key_a: str, key_b: str) -> list[dict]:
+    gcs_cache_pull(_COMPARE_HISTORY_INDEX_FILE)
+    try:
+        index = json.loads(_COMPARE_HISTORY_INDEX_FILE.read_text())
+    except (OSError, ValueError):
+        return []
+    return index.get(_compare_history_pair_key(model_type, key_a, key_b), [])
 
 
 def _run_precision_job_for_segments(
@@ -2179,7 +2247,7 @@ def models_compare():
 
     job_id = _new_compare_job()
     compare_fn = compare_lanes_pairs if model_type == "lanes" else compare_models
-    thread = threading.Thread(target=_run_compare_job, args=(job_id, column, chosen, compare_fn), daemon=True)
+    thread = threading.Thread(target=_run_compare_job, args=(job_id, column, chosen, compare_fn, model_type), daemon=True)
     thread.start()
     return jsonify({"job_id": job_id}), 202
 
@@ -2289,6 +2357,28 @@ def models_compare_map():
     if result["kind"] == "error":
         return jsonify({"error": result["bq_error"]}), 400
     return jsonify(result)
+
+
+@app.route("/models/compare/history", methods=["GET"])
+def models_compare_history():
+    """"Include list of past comparisons (union thereof, for all those
+    comparing the same pair of tables) already in the Comparison top
+    window, as I don't need to ask for a new comparison to get that
+    list" (explicit) - the UNION across every column ever compared for
+    this exact pair (key_a, key_b), newest first, read by the top "Pick
+    two models" card the moment both are selected - no Compare click
+    needed first. key_a/key_b are re-resolved the same as every other
+    /models/* route (never trusted as-is), purely to reject a stale/
+    forged pair before reading the index."""
+    model_type = (request.args.get("model_type") or "speed_limits").strip()
+    key_a = (request.args.get("key_a") or "").strip()
+    key_b = (request.args.get("key_b") or "").strip()
+    if not key_a or not key_b:
+        return jsonify({"error": "Missing key_a/key_b."}), 400
+    chosen, err = _resolve_models_by_keys([key_a, key_b], model_type)
+    if err:
+        return err
+    return jsonify({"history": _compare_history_for_pair(model_type, key_a, key_b)})
 
 
 @app.route("/models/compare/fc-population", methods=["GET"])

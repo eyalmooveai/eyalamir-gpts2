@@ -141,7 +141,7 @@
   // Mismatches mode needs this (opts.cluster) - Network mode already
   // always draws real lines, no point/cluster view to toggle away from.
   const EXPLORE_ZOOM_LINE_THRESHOLD = 14;
-  const EXPLORE_LINE_POINT_COUNT_CAP = 1000; // same reasoning as compare_map.html's own LINE_POINT_COUNT_CAP
+  const EXPLORE_LINE_POINT_COUNT_CAP = 150; // same reasoning/value as compare_map.html's own LINE_POINT_COUNT_CAP (1000 was too high - it matched this app's own default row cap, so a wide/dense result rendered as 1000 animated polylines instead of staying clustered)
   function ensureMap(opts) {
     opts = opts || {};
     mapEl.style.display = 'block';

@@ -64,6 +64,17 @@
   </div>
   <button type="button" id="cmp-load-btn" disabled onclick="cmpRunCompare()">Compare</button>
   <p id="cmp-picker-error" class="badge err" style="display:none; margin-top:10px;"></p>
+
+  {# "Include list of past comparisons ... already in the Comparison top
+     window, as I don't need to ask for a new comparison to get that
+     list" (explicit) - the union of every column ever compared for
+     whichever pair is currently picked, read the instant both models
+     are selected (loadCompareHistory(), called from onModelPickChanged)
+     - never gated behind a Compare click. Doubles as "a results report
+     with the different metrics to compare": each past run's headline
+     metrics (segments, agree %, avg |diff|, cost) side by side, one row
+     per column ever compared. #}
+  <div id="cmp-history-wrap" style="margin-top:14px;"></div>
 </div>
 
 <div class="card" id="cmp-report-card" style="display:none;">
@@ -219,7 +230,16 @@
   // MANY elements to make sense of", not "aggregate below a fixed zoom".
   // When the current result set is small enough to render as real shapes
   // without becoming unreadable, show lines regardless of zoom.
-  const LINE_POINT_COUNT_CAP = 1000;
+  // 1000 (this page's own default row LIMIT) was too high a cap here -
+  // a nationwide comparison capped at exactly 1000 points satisfied
+  // "<= 1000" and rendered as 1,000 individually-animated polylines at
+  // a fully-zoomed-out nationwide view instead of staying clustered
+  // (real regression: "the map does not draw" - effectively hung/blank
+  // under that much simultaneous animated SVG at a wide zoom). 150 still
+  // fixes the ORIGINAL complaint (a handful of points in one state) while
+  // leaving anything closer to the default row cap - almost always a
+  // wide/dense result - on the existing zoom-based clustering.
+  const LINE_POINT_COUNT_CAP = 150;
   const FC_WIDTH = { 1: 7, 2: 5, 3: 4, 4: 3, 5: 2 }; // same convention lanes.html/explore.html already use
   const widthForFc = fc => FC_WIDTH[fc] || 2;
 
@@ -276,16 +296,23 @@
     document.getElementById('cmp-load-btn').disabled = !(a && b && a !== b && col);
   }
 
+  // "Don't let me try to compare a model to itself - remove the model
+  // selected for A from the list of B and vice versa" (explicit) - each
+  // select's own option list excludes whatever the OTHER select
+  // currently holds, refreshed on every change to either one
+  // (onModelPickChanged calls this).
   function populateModelSelects() {
-    const optsHtml = '<option value="">Pick one</option>' +
-      allModels.map(m => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`).join('');
-    ['cmp-model-a', 'cmp-model-b'].forEach(id => {
-      const el = document.getElementById(id);
-      const prev = el.value;
-      el.innerHTML = optsHtml;
-      el.disabled = allModels.length === 0;
-      if (allModels.some(m => m.key === prev)) el.value = prev;
-    });
+    const aEl = document.getElementById('cmp-model-a');
+    const bEl = document.getElementById('cmp-model-b');
+    const aVal = aEl.value, bVal = bEl.value;
+    const optsExcluding = excludeKey => '<option value="">Pick one</option>' +
+      allModels.filter(m => m.key !== excludeKey).map(m => `<option value="${escapeHtml(m.key)}">${escapeHtml(m.label)}</option>`).join('');
+    aEl.innerHTML = optsExcluding(bVal);
+    bEl.innerHTML = optsExcluding(aVal);
+    aEl.disabled = allModels.length === 0;
+    bEl.disabled = allModels.length === 0;
+    if (allModels.some(m => m.key === aVal)) aEl.value = aVal;
+    if (allModels.some(m => m.key === bVal)) bEl.value = bVal;
     document.getElementById('cmp-column').innerHTML = '<option value="">Pick model A and B first</option>';
     document.getElementById('cmp-column').disabled = true;
     updateLoadButton();
@@ -357,6 +384,7 @@
 
   function onModelPickChanged() {
     showPickerError('');
+    populateModelSelects(); // refresh each select's exclusion of the other's current pick
     const a = document.getElementById('cmp-model-a').value;
     const b = document.getElementById('cmp-model-b').value;
     if (a && b && a !== b) {
@@ -367,7 +395,75 @@
       colEl.disabled = true;
       updateLoadButton();
     }
+    loadCompareHistory(a, b);
   }
+
+  // "Include list of past comparisons (union thereof, for all those
+  // comparing the same pair of tables) already in the Comparison top
+  // window, as I don't need to ask for a new comparison to get that
+  // list" (explicit) - read the instant both models are picked, no
+  // Compare click needed. Doubles as "a results report with the
+  // different metrics to compare": every column ever compared for this
+  // pair, with its own headline metrics, in one table.
+  function loadCompareHistory(a, b) {
+    const wrap = document.getElementById('cmp-history-wrap');
+    if (!wrap) return;
+    if (!a || !b || a === b) { wrap.innerHTML = ''; return; }
+    wrap.innerHTML = '<p class="hint" style="font-size:0.78rem; color:var(--muted);">Checking for past comparisons of this pair&hellip;</p>';
+    fetch(`/models/compare/history?model_type=${modelType}&key_a=${encodeURIComponent(a)}&key_b=${encodeURIComponent(b)}`)
+      .then(r => r.json().then(data => ({ ok: r.ok, data })))
+      .then(({ ok, data }) => {
+        if (!ok || data.error) { wrap.innerHTML = ''; return; }
+        const history = data.history || [];
+        if (!history.length) {
+          wrap.innerHTML = '<p class="hint" style="font-size:0.78rem; color:var(--muted);">No past comparisons of this pair yet.</p>';
+          return;
+        }
+        const rows = history.map(h => {
+          const { gbText, costText } = gbCostText(h.gb, h.cost_usd);
+          const when = h.completed_at ? new Date(h.completed_at).toLocaleString() : '';
+          const agreePct = h.agree_pct != null ? (h.agree_pct * 100).toFixed(1) + '%' : 'n/a';
+          return `<tr>
+            <td>${escapeHtml(h.column)}</td>
+            <td>${escapeHtml(when)}</td>
+            <td>${(h.total_segments || 0).toLocaleString()}</td>
+            <td>${agreePct}</td>
+            <td>${h.avg_abs_diff != null ? h.avg_abs_diff : 'n/a'}</td>
+            <td>${gbText} / ${costText}</td>
+            <td><a href="#" onclick="event.preventDefault(); viewPastComparisonColumn('${escapeHtml(h.column)}')">View</a></td>
+          </tr>`;
+        }).join('');
+        wrap.innerHTML = `
+          <p style="font-weight:600; margin:0 0 4px; font-size:0.85rem;">Previous comparisons of this pair</p>
+          <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:0 0 6px;">Every column ever compared for these two models, newest first - click "View" to re-open that report (instant/free if nothing's changed since, billed again otherwise).</p>
+          <div style="overflow-x:auto;">
+            <table class="model-lib-pair-table" style="font-size:0.78rem; margin:0;">
+              <thead><tr>
+                <th title="Which shared column that comparison was run on.">Column</th>
+                <th title="When that comparison finished.">When</th>
+                <th title="Total segments compared.">Segments</th>
+                <th title="Share of segments where both models agreed.">Agree %</th>
+                <th title="Average absolute difference, among disagreeing segments.">Avg |diff|</th>
+                <th title="Real BigQuery cost of that run.">Cost</th>
+                <th></th>
+              </tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>`;
+      })
+      .catch(() => { wrap.innerHTML = ''; });
+  }
+
+  window.viewPastComparisonColumn = function (column) {
+    const colEl = document.getElementById('cmp-column');
+    if (![...colEl.options].some(o => o.value === column)) {
+      colEl.insertAdjacentHTML('afterbegin', `<option value="${escapeHtml(column)}">${escapeHtml(column)}</option>`);
+    }
+    colEl.value = column;
+    colEl.disabled = false;
+    updateLoadButton();
+    cmpRunCompare();
+  };
 
   function gbCostText(gb, cost_usd) {
     const gbText = gb < 0.01 ? '<0.01 GB' : `~${gb.toFixed(gb < 1 ? 3 : 1)} GB`;
@@ -611,7 +707,21 @@
         </p>
         <button type="button" class="btn-secondary" id="rpt-precision-run-btn" onclick="runPrecisionCheck()">Send filtered segments to Quality Checker</button>
         <div id="rpt-precision-status" style="margin-top:8px;"></div>
-        <div id="rpt-precision-table-wrap" style="margin-top:8px;"></div>
+        {# "Make the table wider, minimize my need for clicks" (explicit) -
+           an 11-column table (segment/street/status/ground truth/OSM/
+           HERE/model/city-state/prev/next/links) doesn't fit this page's
+           normal 900px content width without truncating columns. Breaks
+           out of .wrap's centered max-width (the standard "negative
+           margin to the viewport, re-center with an inner max-width"
+           pattern - valid here specifically because .wrap really is
+           centered via margin:auto) - only this table, not the whole
+           Quality Checker card, so the explanatory text above it stays a
+           normal, readable line length. #}
+        <div style="margin:8px calc(50% - 50vw) 0;">
+          <div style="max-width:1400px; margin:0 auto; padding:0 16px;">
+            <div id="rpt-precision-table-wrap"></div>
+          </div>
+        </div>
         <div id="rpt-precision-history" style="margin-top:10px;"></div>
       </div>`}
     `;
@@ -881,6 +991,8 @@
     currentPrecisionJobId = null;
     for (const k in precisionContextCache) delete precisionContextCache[k];
     precisionContextLoading.clear();
+    precisionFetchQueue = [];
+    precisionFetchActive = 0;
     precisionCheckStartedAt = Date.now();
     const runBtn = document.getElementById('rpt-precision-run-btn');
     if (runBtn) runBtn.disabled = true;
@@ -922,49 +1034,85 @@
   // container's own position across each re-render instead.
   // "Enable the comparison with forward-and-backward subsequent/previous
   // segments... add information: city, state, speed-limits on previous
-  // and subsequent road segments (+-N)" (explicit) - real COLUMNS in the
-  // table (not a hidden expand-row - that was the earlier, rejected
-  // design: "the table still does not include columns i asked to add").
-  // Still fetched on demand, per row (never eagerly for the whole batch
-  // - see the backend route's own docstring for why) - a row shows a
-  // "Load" link in these columns until clicked. precisionContextCache is
-  // the single source of truth renderPrecisionSegmentsTable() reads from
-  // for these three columns on EVERY render, so a row's already-loaded
-  // data survives this table's own live poll-driven re-renders with no
-  // separate restore step needed (real complaint this fixes: "I press
-  // Context and get something broken that then closes right away" - the
-  // old hidden-expand-row design rebuilt itself closed on every ~2s poll).
-  function loadPrecisionSegmentContext(segmentId) {
-    if (!currentPrecisionJobId || precisionContextLoading.has(segmentId)) return;
-    precisionContextLoading.add(segmentId);
-    renderPrecisionSegmentsTable(lastPrecisionSegments); // show "Loading..." immediately
+  // and subsequent road segments (+-N)" (explicit), later sharpened to
+  // "you must show them, no click required... minimize my need for
+  // clicks" - real COLUMNS, auto-fetched as each segment arrives (an
+  // earlier click-to-"Load" design was explicitly rejected). Queued
+  // through a small concurrency cap (PRECISION_FETCH_CONCURRENCY) rather
+  // than fired all at once - segments CAN arrive in a burst (e.g. the
+  // first render of a table that already has dozens of finished
+  // segments), and each lookup is itself several BigQuery calls.
+  // precisionContextCache is the single source of truth
+  // renderPrecisionSegmentsTable() reads from for these three columns on
+  // EVERY render, so a row's already-loaded data survives this table's
+  // own live poll-driven re-renders with no separate restore step needed
+  // (real complaint this fixes: "I press Context and get something
+  // broken that then closes right away" - the old hidden-expand-row
+  // design rebuilt itself closed on every ~2s poll).
+  const PRECISION_FETCH_CONCURRENCY = 4;
+  let precisionFetchQueue = [];
+  let precisionFetchActive = 0;
+
+  function fetchPrecisionSegmentContext(segmentId) {
+    if (!currentPrecisionJobId) {
+      precisionContextCache[segmentId] = { error: 'No active run to look this up against.' };
+      return Promise.resolve();
+    }
     const n = parseInt(document.getElementById('rpt-precision-neighbor-n')?.value, 10) || 3;
-    fetch(`/speed-limits/precision-sample/${currentPrecisionJobId}/segment-context?segment_id=${encodeURIComponent(segmentId)}&n=${n}`)
+    return fetch(`/speed-limits/precision-sample/${currentPrecisionJobId}/segment-context?segment_id=${encodeURIComponent(segmentId)}&n=${n}`)
       .then(r => r.json().then(data => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {
         precisionContextCache[segmentId] = (!ok || data.error) ? { error: data.error || 'lookup failed' } : data;
       })
-      .catch(err => { precisionContextCache[segmentId] = { error: err.message }; })
-      .finally(() => {
-        precisionContextLoading.delete(segmentId);
-        renderPrecisionSegmentsTable(lastPrecisionSegments);
-      });
+      .catch(err => { precisionContextCache[segmentId] = { error: err.message }; });
   }
-  window.loadPrecisionSegmentContext = loadPrecisionSegmentContext;
 
-  function precisionContextCellsHtml(segId) {
+  function drainPrecisionFetchQueue() {
+    while (precisionFetchActive < PRECISION_FETCH_CONCURRENCY && precisionFetchQueue.length) {
+      const segId = precisionFetchQueue.shift();
+      precisionFetchActive++;
+      fetchPrecisionSegmentContext(segId).finally(() => {
+        precisionFetchActive--;
+        precisionContextLoading.delete(segId);
+        renderPrecisionSegmentsTable(lastPrecisionSegments);
+        drainPrecisionFetchQueue();
+      });
+    }
+  }
+
+  function queuePrecisionContextFetch(segId) {
+    if (precisionContextLoading.has(segId)) return;
+    precisionContextLoading.add(segId);
+    precisionFetchQueue.push(segId);
+    drainPrecisionFetchQueue();
+  }
+
+  // Retry is still a click (the one case clicking still makes sense -
+  // nothing to show yet, nothing to auto-retry against a real failure).
+  window.retryPrecisionSegmentContext = function (segmentId) {
+    delete precisionContextCache[segmentId];
+    queuePrecisionContextFetch(segmentId);
+    renderPrecisionSegmentsTable(lastPrecisionSegments);
+  };
+
+  // Changing +-N invalidates everything already loaded, so the new N
+  // actually takes visible effect (otherwise already-loaded rows would
+  // silently keep showing the OLD N's data forever).
+  window.onPrecisionNeighborNChange = function () {
+    for (const k in precisionContextCache) delete precisionContextCache[k];
+    renderPrecisionSegmentsTable(lastPrecisionSegments);
+  };
+
+  function precisionContextCellsHtml(segId, toFetch) {
     if (!segId) return { cityState: '—', prev: '—', next: '—' };
     const ctx = precisionContextCache[segId];
     if (ctx === undefined) {
-      if (precisionContextLoading.has(segId)) {
-        const loading = '<span class="hint" style="font-size:0.72rem;">Loading&hellip;</span>';
-        return { cityState: loading, prev: loading, next: loading };
-      }
-      const loadLink = `<a href="#" onclick="event.preventDefault(); event.stopPropagation(); loadPrecisionSegmentContext('${escapeHtml(segId)}')">Load</a>`;
-      return { cityState: loadLink, prev: '—', next: '—' };
+      if (!precisionContextLoading.has(segId) && toFetch) toFetch.push(segId);
+      const loading = '<span class="hint" style="font-size:0.72rem;">Loading&hellip;</span>';
+      return { cityState: loading, prev: loading, next: loading };
     }
     if (ctx.error) {
-      const err = `<span class="badge err" title="${escapeHtml(ctx.error)}" style="display:inline-block;">error</span>`;
+      const err = `<span class="badge err" title="${escapeHtml(ctx.error)}" style="display:inline-block; cursor:pointer;" onclick="event.stopPropagation(); retryPrecisionSegmentContext('${escapeHtml(segId)}')">error - retry</span>`;
       return { cityState: err, prev: '—', next: '—' };
     }
     const cityState = escapeHtml([ctx.city, ctx.state].filter(Boolean).join(', ') || 'unknown');
@@ -998,6 +1146,7 @@
         : '';
       return;
     }
+    const toFetch = [];
     const row = s => {
       const hasLoc = s.lat != null && s.lon != null;
       const svLink = hasLoc ? `<a href="https://www.google.com/maps?q=&layer=c&cbll=${s.lat},${s.lon}" target="_blank" rel="noopener" onclick="event.stopPropagation()">Street View</a>` : '';
@@ -1007,7 +1156,7 @@
       const dirSuffix = s.direction ? ` (${escapeHtml(String(s.direction))})` : '';
       const segIdAttr = escapeHtml(s.segment_id || '');
       const clickAttrs = hasLoc ? ` style="cursor:pointer;" title="Click to locate on the map below" onclick="focusMapOnSegment(${s.lat}, ${s.lon}, '${segIdAttr.replace(/'/g, "\\'")}')"` : '';
-      const ctxCells = precisionContextCellsHtml(s.segment_id);
+      const ctxCells = precisionContextCellsHtml(s.segment_id, toFetch);
       return `<tr data-seg="${segIdAttr}"${clickAttrs}>
         <td title="${escapeHtml(segTitle)}">${escapeHtml(s.segment_id || '')}${dirSuffix}</td>
         <td>${escapeHtml(s.street_name || '')}</td>
@@ -1023,38 +1172,45 @@
       </tr>`;
     };
     const filterNote = onlySigns ? ` (${shown.length.toLocaleString()} with a sign, of ${lastPrecisionSegments.length.toLocaleString()} compared)` : ` (${shown.length.toLocaleString()})`;
+    // Both header rows are sticky (the filter/+-N row, then the column-
+    // label row right under it) so they stay visible while scrolling a
+    // long list - "where is the place to specify +/- roads" (explicit)
+    // was this control scrolling out of view with nothing pinning it in
+    // place.
+    const stickyRow1 = 'position:sticky; top:0; background:var(--card-bg, #fff); z-index:2;';
+    const stickyRow2 = 'position:sticky; top:1.9rem; background:var(--card-bg, #fff); z-index:2;';
     wrap.innerHTML = `
       <p class="hint" style="font-size:0.72rem; color:var(--muted); margin:6px 0 4px;">Segments compared so far${filterNote}:</p>
-      <div id="rpt-precision-scroll" style="max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
-        <table class="model-lib-pair-table" style="font-size:0.76rem; margin:0;">
+      <div id="rpt-precision-scroll" style="max-height:420px; overflow-y:auto; overflow-x:auto; border:1px solid var(--border); border-radius:8px;">
+        <table class="model-lib-pair-table" style="font-size:0.76rem; margin:0; width:100%;">
           <thead>
             <tr>
-              <th></th><th></th><th></th>
-              <th title="Hide rows where no Street View sign was found in either direction - keep only segments that actually have a usable ground truth.">
+              <th style="${stickyRow1}"></th><th style="${stickyRow1}"></th><th style="${stickyRow1}"></th>
+              <th style="${stickyRow1}" title="Hide rows where no Street View sign was found in either direction - keep only segments that actually have a usable ground truth.">
                 <label style="display:flex; align-items:center; gap:4px; font-weight:normal;">
                   <input type="checkbox" id="rpt-precision-only-signs" onchange="renderPrecisionSegmentsTable(lastPrecisionSegments)" ${onlySigns ? 'checked' : ''}> only with sign
                 </label>
               </th>
-              <th></th><th></th><th></th><th></th>
-              <th title="How many segments before/after each sampled one to show speed limits for, when you click 'Load'.">
+              <th style="${stickyRow1}"></th><th style="${stickyRow1}"></th><th style="${stickyRow1}"></th><th style="${stickyRow1}"></th>
+              <th style="${stickyRow1}" title="How many segments before/after each sampled one to show speed limits for - loads automatically.">
                 <label style="display:flex; align-items:center; gap:4px; font-weight:normal;">
-                  &plusmn;N: <input type="number" id="rpt-precision-neighbor-n" value="${escapeHtml(neighborN)}" min="1" max="10" style="width:40px;" onclick="event.stopPropagation()">
+                  &plusmn;N: <input type="number" id="rpt-precision-neighbor-n" value="${escapeHtml(neighborN)}" min="1" max="10" style="width:40px;" onclick="event.stopPropagation()" onchange="onPrecisionNeighborNChange()">
                 </label>
               </th>
-              <th></th><th></th>
+              <th style="${stickyRow1}"></th><th style="${stickyRow1}"></th>
             </tr>
             <tr>
-              <th title="The HERE segment id (and direction, when the ground truth came from one walked direction) - click a row to locate it on the map below.">Segment</th>
-              <th title="Street name, where known.">Street</th>
-              <th title="Outcome of this segment's Street View check.">Status</th>
-              <th title="The real posted speed limit read from the Street View sign.">Ground truth (mph)</th>
-              <th title="OpenStreetMap's own speed limit value for this segment.">OSM</th>
-              <th title="HERE's own speed limit value for this segment.">HERE</th>
-              <th title="This app's inferred ('Model') speed limit for this segment.">Model</th>
-              <th title="City, state for this segment (click 'Load' to fetch).">City/state</th>
-              <th title="The Model speed limit of up to N segments immediately BEFORE this one (nearest first) - click 'Load' to fetch. Hover a value for its street/OSM/HERE detail.">Prev (&plusmn;N)</th>
-              <th title="The Model speed limit of up to N segments immediately AFTER this one (nearest first) - click 'Load' to fetch. Hover a value for its street/OSM/HERE detail.">Next (&plusmn;N)</th>
-              <th>Links</th>
+              <th style="${stickyRow2}" title="The HERE segment id (and direction, when the ground truth came from one walked direction) - click a row to locate it on the map below.">Segment</th>
+              <th style="${stickyRow2}" title="Street name, where known.">Street</th>
+              <th style="${stickyRow2}" title="Outcome of this segment's Street View check.">Status</th>
+              <th style="${stickyRow2}" title="The real posted speed limit read from the Street View sign.">Ground truth (mph)</th>
+              <th style="${stickyRow2}" title="OpenStreetMap's own speed limit value for this segment.">OSM</th>
+              <th style="${stickyRow2}" title="HERE's own speed limit value for this segment.">HERE</th>
+              <th style="${stickyRow2}" title="This app's inferred ('Model') speed limit for this segment.">Model</th>
+              <th style="${stickyRow2}" title="City, state for this segment - loads automatically.">City/state</th>
+              <th style="${stickyRow2}" title="The Model speed limit of up to N segments immediately BEFORE this one (nearest first) - loads automatically. Hover a value for its street/OSM/HERE detail.">Prev (&plusmn;N)</th>
+              <th style="${stickyRow2}" title="The Model speed limit of up to N segments immediately AFTER this one (nearest first) - loads automatically. Hover a value for its street/OSM/HERE detail.">Next (&plusmn;N)</th>
+              <th style="${stickyRow2}">Links</th>
             </tr>
           </thead>
           <tbody>${shown.map(row).join('')}</tbody>
@@ -1062,6 +1218,15 @@
       </div>`;
     const newScroller = document.getElementById('rpt-precision-scroll');
     if (newScroller && savedScrollTop != null) newScroller.scrollTop = savedScrollTop;
+
+    // "You must show them, no click required" (explicit) - auto-fetch
+    // city/state + prev/next for every row as it appears, instead of
+    // waiting for a click. Queued (not fired directly) AFTER the render
+    // above (not from inside precisionContextCellsHtml itself, which
+    // runs mid-render) so this can't recursively re-enter
+    // renderPrecisionSegmentsTable while it's still building the current
+    // pass.
+    toFetch.forEach(queuePrecisionContextFetch);
   }
 
   // "Enable pushing the list to the map below and vice versa" (explicit).
@@ -1507,6 +1672,7 @@
           if (initialKeyA && initialKeyB && allModels.some(m => m.key === initialKeyA) && allModels.some(m => m.key === initialKeyB)) {
             document.getElementById('cmp-model-a').value = initialKeyA;
             document.getElementById('cmp-model-b').value = initialKeyB;
+            loadCompareHistory(initialKeyA, initialKeyB);
             loadColumnsForPair(initialKeyA, initialKeyB, () => {
               if (initialColumn) {
                 const colEl = document.getElementById('cmp-column');

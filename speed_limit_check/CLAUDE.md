@@ -1507,21 +1507,83 @@
     small, spread-out set at a necessarily-wide `fitBounds()` zoom. Fixed
     on all 4 wired-up surfaces (same constant name/reasoning in each
     template, per the established per-template-duplication convention):
-    a `*_LINE_POINT_COUNT_CAP` (1000, same order of magnitude as this
-    app's other "small enough to just render directly" caps) - when the
-    current result set's point count is at or under that cap, real
-    polylines are shown regardless of zoom; above it, the existing
-    zoom-14/15 threshold still applies. `compare_map.html`
-    (`LINE_POINT_COUNT_CAP`/`currentPointCount`), `_model_library_sidebar.html`
-    (`MLIB_LINE_POINT_COUNT_CAP`/`map.__pointCount`, stored per map
-    instance since this template can have several pair maps open at
-    once), `quality.html` (`ISSUE_LINE_POINT_COUNT_CAP`/`issuePointCount`),
-    `explore.html` (`EXPLORE_LINE_POINT_COUNT_CAP`, threaded through as
+    a `*_LINE_POINT_COUNT_CAP` - when the current result set's point
+    count is at or under that cap, real polylines are shown regardless of
+    zoom; above it, the existing zoom-14/15 threshold still applies.
+    `compare_map.html` (`LINE_POINT_COUNT_CAP`/`currentPointCount`),
+    `_model_library_sidebar.html` (`MLIB_LINE_POINT_COUNT_CAP`/
+    `map.__pointCount`, stored per map instance since this template can
+    have several pair maps open at once), `quality.html`
+    (`ISSUE_LINE_POINT_COUNT_CAP`/`issuePointCount`), `explore.html`
+    (`EXPLORE_LINE_POINT_COUNT_CAP`, threaded through as
     `ensureMap({pointCount: ...})` since that template builds a fresh map
     per call rather than keeping module-level state). If a future map
     surface adopts this same cluster/line pattern, give it a point-count
     cap too, not just a zoom threshold - a zoom-only gate will reproduce
     this exact bug the first time someone applies a tight filter.
+    - **Follow-up, real regression this cap itself caused: "the map does
+      not draw" on a nationwide comparison.** The cap was first set to
+      1000 - which is ALSO this app's own default row `LIMIT` on these
+      map queries, so a typical uncapped-feeling result (nationwide,
+      landing right at the 1000-row default) satisfied `<= 1000` and
+      rendered as 1,000 INDIVIDUALLY-ANIMATED polylines at a fully-
+      zoomed-out nationwide view instead of staying clustered - that much
+      simultaneous animated SVG at a wide zoom reads as the map simply
+      never finishing/drawing. Confirmed the underlying data was fine
+      (a live read-only query against the real archived tables showed
+      correct, non-null lat/lon/geometry for the matching rows) before
+      concluding the bug was this threshold, not a data problem. Lowered
+      every `*_LINE_POINT_COUNT_CAP` to 150 - still comfortably fixes the
+      ORIGINAL complaint (a handful of points in one state), while any
+      result close to the default row cap - almost always a wide/dense
+      one - now correctly stays on zoom-based clustering as it did before
+      this feature existed. If this cap is ever raised again, check it
+      against this page's own default/typical row limit first, not just
+      "is it big enough to look generous."
+  - **Follow-up, two more explicit asks: a durable "past comparisons"
+    list for the top "Pick two models" card, and fixing "which one is
+    mine?" when a Quality Checker result opens on the Quality page.**
+    - **"Include list of past comparisons (union thereof, for all those
+      comparing the same pair of tables) already in the Comparison top
+      window, as I don't need to ask for a new comparison to get that
+      list"** - a new durable index, `app.py`'s `_COMPARE_HISTORY_INDEX_FILE`
+      (disk+GCS, same established pattern as `_PRECISION_COMPARE_INDEX_FILE`),
+      keyed by pair ALONE (`_compare_history_pair_key`, order-independent,
+      NOT also keyed by column - the union across every column ever
+      compared is the explicit point), recording one entry per completed
+      `PairResult` every time `/models/compare` finishes (`_run_compare_job`
+      now takes `model_type` and calls `_record_compare_history` once per
+      pair in the result - a 2-3 model selection produces more than one).
+      Served by `GET /models/compare/history`. `compare_map.html`'s top
+      card now calls `loadCompareHistory(keyA, keyB)` the instant both
+      models are picked (`onModelPickChanged`, and the deep-link restore
+      path) - NOT gated behind clicking Compare. Doubles as "a results
+      report with the different metrics to compare": rendered as a table
+      (column, when, segments, agree %, avg |diff|, cost), one row per
+      past column compared for this pair, each with a "View" link
+      (`viewPastComparisonColumn`) that sets the column picker and calls
+      `cmpRunCompare()` directly - instant/free if `_cached_pair_result()`
+      still holds it (tables haven't changed), billed again otherwise,
+      exactly like running it fresh would be.
+    - **"I click 'View results' [on a Quality Checker report] but it
+      sends me to the Quality page, and that page has many comparisons -
+      which one is mine?"** The remembered run's results DID already
+      render into `#precision-sample-results` (`renderPrecisionResults`/
+      `showPrecisionInterrupted`, via the `archimedes-precision-job`
+      localStorage key `openPrecisionOnQualityPage` sets) - the real
+      problem was visibility: this is a long page (RMSE gauges, maps, a
+      custom-test box, ...) that loads scrolled to the top, so a result
+      rendered further down was trivially easy to miss, especially next
+      to the "Previous runs" list's own many OTHER entries. Fixed with
+      `scrollToPrecisionResultOnLoad()` - set as `window.__scrollToPrecisionOnLoad`
+      only on the specific arrival path that matters (a fresh page load
+      carrying a remembered job via localStorage, not an ordinary click
+      inside the already-open Previous Runs list, which needs no forced
+      scroll since the user is already looking at that part of the page)
+      - which scrolls `#precision-sample-results` into view and gives it
+      a brief yellow flash (`.precision-result-highlight`) once results
+      land, so it reads as THE answer rather than one more thing on a
+      long page.
 
 - **Model Registry Compare sidebar - browse archived speed-limit model
   variants by state/period, then compare 2-3 of them, shown on every
@@ -2400,6 +2462,62 @@
     "size" meant the disagreement's own magnitude (`abs_diff`, what the
     underlying query's `ORDER BY` actually sorts by), not segment length
     - reworded to "top N by largest disagreement (|diff|)".
+  - **Follow-up, real screenshot after a stale deployment got redeployed
+    (the fixes above were never actually broken - the live site just
+    hadn't picked up that day's pushes yet; always suspect this first
+    when a just-pushed fix "still" doesn't show up, before re-debugging
+    the same code again) plus four more explicit asks in the same
+    message:**
+    - **"Don't let me compare a model to itself - remove the model
+      selected for A from the list of B and vice versa."**
+      `populateModelSelects()` now builds each of `#cmp-model-a`/
+      `#cmp-model-b`'s own option list EXCLUDING whatever the OTHER
+      select currently holds, and `onModelPickChanged()` (fired by
+      either select's `change` event) calls it again so both lists'
+      exclusions stay live as the user picks - setting `.value`
+      programmatically doesn't fire `change`, so no infinite loop risk.
+    - **"You must show [city/state], no click required... minimize my
+      need for clicks"** - directly overrides this feature's own earlier
+      design (an explicit per-row "Load" link, justified by cost
+      caution - see this section's earlier follow-up). City/state AND
+      prev/next now auto-fetch for every row as it appears, no click at
+      all: `renderPrecisionSegmentsTable()`'s own row-building pass
+      collects which segment ids still need a lookup into a `toFetch`
+      list (never firing the fetch synchronously mid-render, which would
+      recursively re-enter itself), then AFTER the render completes,
+      queues each one through `queuePrecisionContextFetch()`. That queue
+      is capped at `PRECISION_FETCH_CONCURRENCY` (4) concurrent lookups,
+      not fired all at once - segments can arrive in a burst (e.g. the
+      very first render of a table that already has dozens of finished
+      segments), and each lookup is itself several real BigQuery calls,
+      so an uncapped burst would be both a cost spike and a BigQuery
+      concurrency spike. A genuine error still shows a clickable "error -
+      retry" badge (`retryPrecisionSegmentContext()`) - the one case
+      where a click still makes sense, since there's nothing to
+      auto-retry against a real failure. Changing the `+-N` input
+      (`onPrecisionNeighborNChange()`) invalidates every already-loaded
+      row's cache entry and re-queues them all, so a new N actually takes
+      effect instead of already-loaded rows silently keeping the old N's
+      data forever.
+    - **"Where is the place to specify +/- roads before/after?"** - the
+      `+-N` control (and the "only with sign" filter) live inside the
+      table's own header, which scrolls out of view with the rest of the
+      header once you scroll down a long list - genuinely hard to find
+      again. Both header rows are now `position: sticky` (one pinned at
+      `top:0`, the column-label row right under it at a fixed offset)
+      so they stay visible the whole time the table is scrolled.
+    - **"Make the table wider"** - an 11-column table doesn't fit this
+      app's normal 900px content width (`.wrap`'s own `max-width`)
+      without truncating columns. `#rpt-precision-table-wrap` (not the
+      whole Quality Checker card - the explanatory text above it stays a
+      normal, readable line length) now breaks out of that width via the
+      standard "negative margin to the viewport, re-center with an inner
+      max-width" pattern (valid here specifically because `.wrap` really
+      is centered via `margin:auto`), capped at 1400px so it doesn't
+      stretch edge-to-edge on an ultra-wide monitor. The table's own
+      scroll box also gained `overflow-x:auto` as a safety net (a very
+      small window could still need to scroll sideways) and a taller
+      `max-height` (420px, was 260px) since there's more room now.
 
 - **Lanes - the second real model in Archimedes** ("turn on the lanes
   model in the home page... compare lanes models for July and October

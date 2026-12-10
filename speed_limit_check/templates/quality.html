@@ -613,6 +613,7 @@
     const el = document.getElementById('precision-sample-results');
     el.style.display = 'block';
     window.__openRunId = jobId; loadPrecisionRuns();
+    if (window.__scrollToPrecisionOnLoad) { const fn = window.__scrollToPrecisionOnLoad; window.__scrollToPrecisionOnLoad = null; fn(); }
     el.innerHTML = `<span class="badge warn">${job.status === 'error' ? 'Error' : (job.status === 'paused' ? 'Paused' : 'Interrupted')}</span>`
       + `<pre class="log">${escapeHtml(job.error || 'The run stopped before finishing.')}</pre>`
       + `<p style="color:var(--muted); font-size:0.85rem;">${job.segments_done || 0}/${job.segments_total || '?'} segments were finished.</p>`
@@ -1006,6 +1007,7 @@
     const el = document.getElementById('precision-sample-results');
     el.style.display = 'block';
     window.__openRunId = jobId; loadPrecisionRuns();
+    if (window.__scrollToPrecisionOnLoad) { const fn = window.__scrollToPrecisionOnLoad; window.__scrollToPrecisionOnLoad = null; fn(); }
     el.innerHTML = `
       ${recalcHtml}
       <p style="margin:0 0 6px;">Sample size: ${stats.sample_size} &middot; segments with a sign found: ${stats.segments_with_any_sign} (${pctOrNa(stats.segment_sign_find_rate)}) &middot; sign observations: ${obs.length}${obs.length > stats.segments_with_any_sign ? ' <span style="color:var(--muted);" title="A segment whose two driving directions each had their own sign gives two observations (one per direction), so observations can exceed segments.">(a segment with a sign in each direction counts once per direction)</span>' : ''} &middot; Street View calls: ${payload.api_calls.streetview} &middot; Vision calls: ${payload.api_calls.vision}</p>
@@ -1056,9 +1058,31 @@
       ${obsTableHtml('p', shown)}`;
   }
 
+  // "I click 'View results' [from Compare] but this page has many
+  // comparisons, which one is mine?" (explicit) - the remembered run's
+  // results DO already render into #precision-sample-results (see
+  // renderPrecisionResults/showPrecisionInterrupted below), but this is
+  // a long page (RMSE gauges, maps, custom test box, ...) that loads
+  // scrolled to the top, so a result rendered further down is easy to
+  // miss entirely. scrollToPrecisionResultOnLoad() jumps straight to it
+  // and gives it a brief highlight flash, specifically for THIS arrival
+  // path (a fresh page load carrying a remembered job) - not for every
+  // ordinary click inside the already-open Previous Runs list, which
+  // doesn't need a forced scroll since the user is already looking at
+  // that part of the page.
+  function scrollToPrecisionResultOnLoad() {
+    const el = document.getElementById('precision-sample-results');
+    if (!el) return;
+    setTimeout(() => {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      el.classList.add('precision-result-highlight');
+      setTimeout(() => el.classList.remove('precision-result-highlight'), 2500);
+    }, 100);
+  }
+
   try {
     const lastJob = localStorage.getItem('archimedes-precision-job');
-    if (lastJob) pollPrecisionSample(lastJob);
+    if (lastJob) { window.__scrollToPrecisionOnLoad = scrollToPrecisionResultOnLoad; pollPrecisionSample(lastJob); }
   } catch (e) {}
 
   window.runPrecisionSample = function () {
@@ -1093,6 +1117,15 @@
   .best-cell { font-weight: 600; }
   .best-dot { color: #2f9e44; }
   .dir-hint { font-weight: 400; font-size: 0.72rem; color: var(--muted); }
+  /* "Which one is mine?" (explicit) - a brief flash on the precision
+     results block when it's scrolled to automatically (arriving from a
+     remembered job elsewhere in the app), so it reads as THE answer,
+     not just one more thing on a long page. */
+  .precision-result-highlight { animation: precision-result-flash 2.5s ease-out; }
+  @keyframes precision-result-flash {
+    0% { background: #fff59d; box-shadow: 0 0 0 4px #fff59d; }
+    100% { background: transparent; box-shadow: 0 0 0 0 transparent; }
+  }
 </style>
 <div id="sign-modal" class="modal-overlay" hidden onclick="if (event.target === this) closeSignModal()">
   <div class="lightbox-inner">
@@ -1143,7 +1176,7 @@
   let issueLineLayer = null;
   let issuePointCount = 0;
   const ISSUE_ZOOM_LINE_THRESHOLD = 14;
-  const ISSUE_LINE_POINT_COUNT_CAP = 1000; // same reasoning as compare_map.html's own LINE_POINT_COUNT_CAP
+  const ISSUE_LINE_POINT_COUNT_CAP = 150; // same reasoning/value as compare_map.html's own LINE_POINT_COUNT_CAP (1000 was too high - it matched this app's own default row cap, so a wide/dense result rendered as 1000 animated polylines instead of staying clustered)
   function issueLineLatLngsFromGeojson(geojsonStr) {
     if (!geojsonStr) return null;
     try {
